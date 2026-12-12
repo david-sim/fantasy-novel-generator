@@ -1,0 +1,79 @@
+# Render Blueprint for NovelEngine's backend (API + worker).
+#
+# This is an optional IaC convenience, not a replacement for the
+# step-by-step dashboard walkthrough in docs/deployment-runbook.md. Either
+# approach works:
+#   - Dashboard: create the `web` and `worker` services by hand (see the
+#     runbook) — more clicks, but no YAML to maintain and a gentler first
+#     deploy since you can see each setting as you go.
+#   - Blueprint (this file): in the Render dashboard, "New > Blueprint",
+#     point it at this repo, and Render creates/updates both services from
+#     this spec in one step. Secret-valued env vars are still entered by
+#     hand in the Render dashboard (see `sync: false` below) — Render
+#     deliberately refuses to store real secrets in a committed file.
+#
+# Both services share the same backend/Dockerfile image (see
+# docs/deployment-runbook.md "Render" section for the full env var list and
+# where each value comes from).
+services:
+  - type: web
+    name: novelengine-api
+    runtime: docker
+    repo: https://github.com/david-sim/fantasy-novel-generator
+    branch: main
+    dockerContext: backend
+    dockerfilePath: backend/Dockerfile
+    plan: starter
+    autoDeployTrigger: commit
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: gpt-4o
+      - key: LLM_TEMPERATURE
+        value: "0.7"
+      - key: MAX_REVISION_LOOPS
+        value: "5"
+      - key: CORS_ORIGINS
+        sync: false
+
+  - type: worker
+    name: novelengine-worker
+    runtime: docker
+    repo: https://github.com/david-sim/fantasy-novel-generator
+    branch: main
+    dockerContext: backend
+    dockerfilePath: backend/Dockerfile
+    dockerCommand: python -m app.worker
+    plan: starter
+    autoDeployTrigger: commit
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: gpt-4o
+      - key: LLM_TEMPERATURE
+        value: "0.7"
+      - key: MAX_REVISION_LOOPS
+        value: "5"
