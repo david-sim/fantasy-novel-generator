@@ -96,7 +96,7 @@ Supabase dashboard → **Project Settings**:
 | Project URL | **API** → **Project URL** | `SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_URL` |
 | `anon` `public` key | **API** → **Project API keys** → `anon` `public` | `NEXT_PUBLIC_SUPABASE_ANON_KEY` |
 | `service_role` key | **API** → **Project API keys** → `service_role` (⚠️ server-only, never expose to the frontend) | `SUPABASE_SERVICE_ROLE_KEY` |
-| JWT secret | **API** → **JWT Settings** → **JWT Secret** | `SUPABASE_JWT_SECRET` |
+| JWT secret *(older projects only — see note below)* | **API** → **JWT Settings** → **Legacy JWT Secret** | `SUPABASE_JWT_SECRET` *(optional)* |
 
 **Note on `DATABASE_URL` format**: the backend uses SQLAlchemy with the
 `psycopg` (v3) driver, so the URL must use the `postgresql+psycopg://` scheme,
@@ -106,6 +106,31 @@ connection string and change the scheme prefix, e.g.:
 ```
 postgresql+psycopg://postgres.xxxxx:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres
 ```
+
+**Note on `SUPABASE_JWT_SECRET` and Supabase's "JWT Signing Keys"**: as of
+late 2024/2025, Supabase has been migrating projects from a single shared
+HS256 **JWT Secret** to asymmetric **JWT Signing Keys** (ES256 by default).
+If your project's **API** → **JWT Settings** page shows a banner like
+*"Legacy JWT secret has been migrated to new JWT Signing Keys"*, your
+project has already moved to the new system and does **not** expose a
+usable shared secret — the "key" shown there is a public/private signing
+key pair, not a drop-in replacement for `SUPABASE_JWT_SECRET`.
+
+This is fine either way — the backend auto-detects which mode to use:
+
+- **New projects on JWT Signing Keys** (no legacy secret shown/available):
+  leave `SUPABASE_JWT_SECRET` **unset** (don't set it to an empty string
+  either — just omit it entirely). The backend falls back to verifying
+  tokens against Supabase's public JWKS endpoint
+  (`{SUPABASE_URL}/auth/v1/.well-known/jwks.json`), which only needs
+  `SUPABASE_URL` (already required above) — no extra configuration.
+- **Older/unmigrated projects still showing a legacy JWT Secret**: you can
+  set `SUPABASE_JWT_SECRET` as before, or simply leave it unset and let the
+  backend use JWKS verification instead — both work.
+
+Don't worry about figuring out which mode your project is in: just try
+`SUPABASE_URL` alone first (no `SUPABASE_JWT_SECRET`), since every Supabase
+project exposes a JWKS endpoint regardless of which signing mode it uses.
 
 ### 1.5 Configure Google as an OAuth provider
 
@@ -288,7 +313,7 @@ processes read the same settings via `backend/app/core/config.py`), except
 | `DATABASE_URL` | `postgresql+psycopg://...` | [§1.4](#14-get-connection-string--keys) — **you supply** |
 | `SUPABASE_URL` | `https://<project-ref>.supabase.co` | [§1.4](#14-get-connection-string--keys) — **you supply** |
 | `SUPABASE_SERVICE_ROLE_KEY` | service role key | [§1.4](#14-get-connection-string--keys) — **you supply** |
-| `SUPABASE_JWT_SECRET` | JWT secret | [§1.4](#14-get-connection-string--keys) — **you supply** |
+| `SUPABASE_JWT_SECRET` *(optional)* | JWT secret, **only if** your project still shows a legacy one — otherwise omit entirely | [§1.4](#14-get-connection-string--keys) — **you supply, or leave unset** |
 | `REDIS_URL` | `rediss://default:...@....upstash.io:6379` | [§3](#3-upstash-redis) — **you supply** |
 | `OPENAI_API_KEY` | `sk-...` | [§6](#6-openai) — **you supply** |
 | `LLM_MODEL` | `gpt-4o` | deterministic, same as `.env.example` default |
@@ -463,7 +488,13 @@ Once Supabase, Google OAuth, Upstash, Render, and Vercel are all wired up:
   **Supabase's** callback URL (`https://<project-ref>.supabase.co/auth/v1/callback`),
   not your Vercel app URL — this is the single most common first-deploy
   mistake with this flow.
-- **401s on every API call right after deploy** — usually means
-  `SUPABASE_JWT_SECRET` on Render doesn't match the Supabase project's actual
-  JWT secret (e.g. copy-pasted with a trailing space, or using the wrong
-  project). Re-copy it from **Project Settings** → **API** → **JWT Settings**.
+- **401s on every API call right after deploy** — if you're using
+  `SUPABASE_JWT_SECRET`, this usually means it doesn't match the Supabase
+  project's actual JWT secret (e.g. copy-pasted with a trailing space, or
+  using the wrong project) — re-copy it from **Project Settings** → **API**
+  → **JWT Settings**. If your project uses the newer JWT Signing Keys
+  system instead (no legacy secret available — see
+  [§1.4](#14-get-connection-string--keys)), make sure `SUPABASE_JWT_SECRET`
+  is left unset on Render rather than set to a blank/placeholder value, and
+  double check `SUPABASE_URL` is correct — the backend verifies tokens
+  against that project's JWKS endpoint in this mode.
