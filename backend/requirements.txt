@@ -5,6 +5,10 @@ python-dotenv>=1.0.0
 
 # LLM Auth
 python-jose[cryptography]>=3.3.0
+# Direct HTTP client used to fetch Supabase's JWKS endpoint for verifying
+# modern asymmetric Supabase JWTs (also a transitive dep of `supabase`
+# below, but we rely on it directly in app.core.auth).
+httpx>=0.27.0
 
 # LangChain / LangGraph
 langchain>=0.2.0
