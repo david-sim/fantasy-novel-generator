@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createServerSupabaseClient } from "@/lib/supabaseServer";
 import { getNovel } from "@/lib/api";
@@ -20,6 +21,12 @@ export default async function NovelDetailPage({ params }: { params: { id: string
   return (
     <main className="mx-auto max-w-3xl space-y-6 p-4 sm:space-y-8 sm:p-8">
       <div>
+        <Link
+          href="/novels"
+          className="mb-3 inline-block text-sm text-gray-500 hover:text-gray-800"
+        >
+          &larr; Back to My Novels
+        </Link>
         <h1 className="text-xl font-semibold sm:text-2xl">{novel.title}</h1>
         <div className="mt-1 flex flex-wrap gap-2 text-sm text-gray-500">
           {novel.genre && (
@@ -57,7 +64,19 @@ export default async function NovelDetailPage({ params }: { params: { id: string
                   Chapter {chapter.chapter_number}
                   {chapter.title ? `: ${chapter.title}` : ""}
                 </p>
-                {chapter.summary && <p className="text-sm text-gray-600">{chapter.summary}</p>}
+                {chapter.summary && (
+                  <p className="mt-1 text-sm text-gray-600">{chapter.summary}</p>
+                )}
+                {chapter.content && (
+                  <details className="mt-2">
+                    <summary className="cursor-pointer text-sm font-medium text-blue-600 hover:underline">
+                      Read chapter
+                    </summary>
+                    <div className="mt-3 whitespace-pre-wrap border-t border-gray-100 pt-3 text-sm leading-relaxed text-gray-800">
+                      {chapter.content}
+                    </div>
+                  </details>
+                )}
               </li>
             ))}
           </ul>
@@ -76,6 +95,16 @@ export default async function NovelDetailPage({ params }: { params: { id: string
                   {character.name}
                   {character.role ? ` — ${character.role}` : ""}
                 </p>
+                {character.backstory && (
+                  <p className="mt-1 whitespace-pre-wrap text-sm text-gray-600">
+                    {character.backstory}
+                  </p>
+                )}
+                {character.arc_summary && (
+                  <p className="mt-1 whitespace-pre-wrap text-sm text-gray-500">
+                    <span className="font-medium text-gray-700">Arc:</span> {character.arc_summary}
+                  </p>
+                )}
               </li>
             ))}
           </ul>
@@ -94,6 +123,11 @@ export default async function NovelDetailPage({ params }: { params: { id: string
                   {creature.name}
                   {creature.species_type ? ` — ${creature.species_type}` : ""}
                 </p>
+                {creature.lore_description && (
+                  <p className="mt-1 whitespace-pre-wrap text-sm text-gray-600">
+                    {creature.lore_description}
+                  </p>
+                )}
               </li>
             ))}
           </ul>
