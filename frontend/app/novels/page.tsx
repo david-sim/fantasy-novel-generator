@@ -2,6 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createServerSupabaseClient } from "@/lib/supabaseServer";
 import { listNovels } from "@/lib/api";
+import CreateNovelForm from "./CreateNovelForm";
 
 export default async function NovelsPage() {
   const supabase = createServerSupabaseClient();
@@ -17,14 +18,20 @@ export default async function NovelsPage() {
 
   return (
     <main className="mx-auto max-w-3xl p-4 sm:p-8">
-      <h1 className="mb-6 text-xl font-semibold sm:text-2xl">My Novels</h1>
+      <div className="mb-6 flex items-center justify-between">
+        <h1 className="text-xl font-semibold sm:text-2xl">My Novels</h1>
+        {novels.length > 0 && <CreateNovelForm />}
+      </div>
 
       {novels.length === 0 ? (
-        <div className="rounded border border-dashed border-gray-300 p-8 text-center">
-          <p className="text-gray-600">You haven&apos;t generated any novels yet.</p>
-          <p className="mt-1 text-sm text-gray-500">
-            Create a novel and start a generation job to see it here.
-          </p>
+        <div className="space-y-6">
+          <div className="rounded border border-dashed border-gray-300 p-8 text-center">
+            <p className="text-gray-600">You haven&apos;t generated any novels yet.</p>
+            <p className="mt-1 text-sm text-gray-500">
+              Create a novel below and start a generation job to see it here.
+            </p>
+          </div>
+          <CreateNovelForm defaultOpen />
         </div>
       ) : (
         <ul className="space-y-3">

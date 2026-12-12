@@ -98,8 +98,23 @@ function apiPost<T>(path: string, body: unknown, accessToken: string): Promise<T
   });
 }
 
+export interface NovelCreateInput {
+  title: string;
+  genre?: string;
+  tone?: string;
+  themes?: string;
+  synopsis?: string;
+}
+
 export function listNovels(accessToken: string): Promise<NovelSummary[]> {
   return apiFetch<NovelSummary[]>("/api/novels", accessToken);
+}
+
+export function createNovel(
+  input: NovelCreateInput,
+  accessToken: string
+): Promise<NovelSummary> {
+  return apiPost<NovelSummary>("/api/novels", input, accessToken);
 }
 
 export function getNovel(novelId: number, accessToken: string): Promise<NovelDetail> {
