@@ -64,7 +64,7 @@ class Novel(Base):
     )  # Supabase auth user id (JWT 'sub' claim) — scopes novels per-user
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     genre: Mapped[Optional[str]] = mapped_column(String(100))
-    tone: Mapped[Optional[str]] = mapped_column(String(100))
+    tone: Mapped[Optional[str]] = mapped_column(Text)
     themes: Mapped[Optional[str]] = mapped_column(Text)          # comma-separated or JSON string
     synopsis: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(

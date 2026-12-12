@@ -107,6 +107,7 @@ export default function CreateNovelForm({ defaultOpen = false }: CreateNovelForm
             id="novel-title"
             type="text"
             required
+            maxLength={255}
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder="e.g. The Shattered Crown"
@@ -122,6 +123,7 @@ export default function CreateNovelForm({ defaultOpen = false }: CreateNovelForm
             <input
               id="novel-genre"
               type="text"
+              maxLength={100}
               value={genre}
               onChange={(e) => setGenre(e.target.value)}
               placeholder="e.g. High Fantasy"
