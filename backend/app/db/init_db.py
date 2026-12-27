@@ -57,6 +57,12 @@ def _run_column_migrations() -> None:
                 conn.execute(
                     text("ALTER TABLE novel ADD COLUMN owner_id VARCHAR(255) NOT NULL DEFAULT ''")
                 )
+        if "series_id" not in novel_columns:
+            # No DB-level FK constraint needed — the ORM relationship handles
+            # series linkage, and the column must stay nullable.
+            logger.info("Migrating 'novel' table: adding 'series_id' column.")
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE novel ADD COLUMN series_id INTEGER"))
 
 
 def init_db() -> None:

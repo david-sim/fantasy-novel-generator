@@ -2,7 +2,7 @@
 Shared Redis connection + RQ queue accessors for NovelEngine's async
 generation jobs (Phase 2 of the architecture migration).
 
-Both the FastAPI process (enqueueing jobs from ``app.api.novels``) and the
+Both the FastAPI process (enqueueing jobs from ``app.api.agent_runs``) and the
 worker process (``app.worker``) import from here so they always agree on the
 Redis connection and queue name.
 

@@ -16,12 +16,13 @@ from typing import List, Optional
 from sqlalchemy import (
     JSON,
     DateTime,
-    Enum,
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     func,
 )
@@ -62,6 +63,9 @@ class Novel(Base):
     owner_id: Mapped[str] = mapped_column(
         String(255), nullable=False, index=True
     )  # Supabase auth user id (JWT 'sub' claim) — scopes novels per-user
+    series_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("series.id", ondelete="SET NULL"), index=True
+    )  # Optional grouping (WS-A); novels survive series deletion via SET NULL
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     genre: Mapped[Optional[str]] = mapped_column(String(100))
     tone: Mapped[Optional[str]] = mapped_column(Text)
@@ -87,11 +91,25 @@ class Novel(Base):
     creatures: Mapped[List["Creature"]] = relationship(
         "Creature", back_populates="novel", cascade="all, delete-orphan"
     )
-    agent_logs: Mapped[List["AgentLog"]] = relationship(
-        "AgentLog", back_populates="novel", cascade="all, delete-orphan"
+    agent_runs: Mapped[List["AgentRun"]] = relationship(
+        "AgentRun", back_populates="novel", cascade="all, delete-orphan"
     )
-    generation_jobs: Mapped[List["GenerationJob"]] = relationship(
-        "GenerationJob", back_populates="novel", cascade="all, delete-orphan"
+    # series_id is nulled by the FK on series deletion; no delete-orphan here
+    # on purpose so removing a Series never destroys its novels.
+    series: Mapped[Optional["Series"]] = relationship(
+        "Series", back_populates="novels"
+    )
+    artifacts: Mapped[List["Artifact"]] = relationship(
+        "Artifact", back_populates="novel", cascade="all, delete-orphan"
+    )
+    stages: Mapped[List["WorkflowStage"]] = relationship(
+        "WorkflowStage", back_populates="novel", cascade="all, delete-orphan"
+    )
+    approvals: Mapped[List["ApprovalEvent"]] = relationship(
+        "ApprovalEvent", back_populates="novel", cascade="all, delete-orphan"
+    )
+    usage_entries: Mapped[List["UsageLedgerEntry"]] = relationship(
+        "UsageLedgerEntry", back_populates="novel", cascade="all, delete-orphan"
     )
 
     def __repr__(self) -> str:
@@ -191,104 +209,27 @@ class Creature(Base):
 
 
 # ---------------------------------------------------------------------------
-# AgentLog
+# AgentRun — WS-C3c single-agent run tracking (Redis + RQ)
 # ---------------------------------------------------------------------------
 
-AGENT_NAMES = (
-    "world_architect",
-    "creature_architect",
-    "character_agent",
-    "plot_agent",
-    "scene_writer",
-    "red_team_auditor",
-    "prose_stylist",
-    "orchestrator",
-)
+class AgentRun(Base):
+    __tablename__ = "agent_run"
 
-AGENT_STATUSES = ("started", "running", "completed", "error")
-
-
-class AgentLog(Base):
-    __tablename__ = "agent_log"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    novel_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("novel.id", ondelete="CASCADE"), nullable=False
-    )
-    agent_name: Mapped[str] = mapped_column(
-        Enum(*AGENT_NAMES, name="agent_name_enum"), nullable=False
-    )
-    status: Mapped[str] = mapped_column(
-        Enum(*AGENT_STATUSES, name="agent_status_enum"),
-        nullable=False,
-        default="started",
-    )
-    input_summary: Mapped[Optional[str]] = mapped_column(Text)
-    output_summary: Mapped[Optional[str]] = mapped_column(Text)
-    thoughts: Mapped[Optional[str]] = mapped_column(Text)        # chain-of-thought / scratchpad
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    novel_id: Mapped[int] = mapped_column(Integer, ForeignKey("novel.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    mode: Mapped[Optional[str]] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(50), nullable=False, default="queued")
+    result: Mapped[Optional[dict]] = mapped_column(JSON)
     error_message: Mapped[Optional[str]] = mapped_column(Text)
-    run_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
-    # Relationships
-    novel: Mapped["Novel"] = relationship("Novel", back_populates="agent_logs")
+    novel: Mapped["Novel"] = relationship("Novel", back_populates="agent_runs")
 
     def __repr__(self) -> str:
-        return (
-            f"<AgentLog id={self.id!r} agent={self.agent_name!r} status={self.status!r}>"
-        )
-
-
-# ---------------------------------------------------------------------------
-# GenerationJob — Phase 2 async job tracking (Redis + RQ)
-# ---------------------------------------------------------------------------
-
-GENERATION_JOB_STATUSES = ("queued", "running", "succeeded", "failed")
-
-
-class GenerationJob(Base):
-    """
-    Tracks a single async ``execute_graph()`` run enqueued via RQ.
-
-    ``id`` is the same string used as the RQ job id (a UUID generated by the
-    API when the job is enqueued — see ``app.api.novels.generate_novel``),
-    so this row and the underlying RQ job are always addressable by the same
-    identifier. ``app.worker.run_generation_job`` updates ``status`` /
-    ``error_message`` / result fields as the job progresses; fine-grained
-    per-node progress is read from the existing ``AgentLog`` rows each agent
-    node already writes (via ``novel_id``), rather than duplicated here.
-    """
-
-    __tablename__ = "generation_job"
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # RQ job id (UUID string)
-    novel_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("novel.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    status: Mapped[str] = mapped_column(
-        Enum(*GENERATION_JOB_STATUSES, name="generation_job_status_enum"),
-        nullable=False,
-        default="queued",
-    )
-    error_message: Mapped[Optional[str]] = mapped_column(Text)
-    chapter_count: Mapped[Optional[int]] = mapped_column(Integer)
-    feedback_score: Mapped[Optional[int]] = mapped_column(Integer)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), nullable=False
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now(),
-        nullable=False,
-    )
-
-    # Relationships
-    novel: Mapped["Novel"] = relationship("Novel", back_populates="generation_jobs")
-
-    def __repr__(self) -> str:
-        return f"<GenerationJob id={self.id!r} novel_id={self.novel_id!r} status={self.status!r}>"
+        return f"<AgentRun id={self.id!r} agent={self.agent_id!r} status={self.status!r}>"
 
 
 # ---------------------------------------------------------------------------
@@ -327,4 +268,291 @@ class LoreEmbedding(Base):
         return (
             f"<LoreEmbedding id={self.id!r} collection={self.collection_name!r} "
             f"novel_id={self.novel_id!r}>"
+        )
+
+
+# ---------------------------------------------------------------------------
+# WS-A data-model foundation: series, artifacts (+ versions), workflow
+# stages, approvals and the usage ledger.
+# ---------------------------------------------------------------------------
+
+ARTIFACT_KINDS = (
+    "brief",
+    "world",
+    "character",
+    "outline",
+    "chapter",
+    "scene",
+    "review",
+    "style_sheet",
+    "checklist",
+    "manuscript",
+)
+
+ARTIFACT_VERSION_ORIGINS = ("writer", "agent")
+
+ARTIFACT_VERSION_STATUSES = ("provisional", "approved", "discarded", "superseded")
+
+WORKFLOW_STAGE_TYPES = (
+    "creative_brief",
+    "world_and_cast",
+    "story_design",
+    "draft",
+    "structural_review",
+    "editorial_passes",
+    "publication_preparation",
+    "final_checks",
+)
+
+WORKFLOW_STAGE_STATUSES = ("locked", "in_progress", "needs_review", "approved")
+
+APPROVAL_DECISIONS = ("approved", "rejected")
+
+USAGE_LEDGER_STATUSES = ("reserved", "settled", "adjusted", "refunded")
+
+
+class Series(Base):
+    """
+    Owner-scoped grouping of novels that share a world, cast or brand.
+
+    Deletion never cascades to novels: ``Novel.series_id`` carries
+    ``ondelete="SET NULL"``, so the novels survive and simply become
+    ungrouped.
+    """
+
+    __tablename__ = "series"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[str] = mapped_column(
+        String(255), nullable=False, index=True
+    )  # Supabase auth user id (JWT 'sub' claim) — scopes series per-user
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    # Relationships
+    novels: Mapped[List["Novel"]] = relationship("Novel", back_populates="series")
+
+    def __repr__(self) -> str:
+        return f"<Series id={self.id!r} title={self.title!r}>"
+
+
+class Artifact(Base):
+    """
+    A named piece of authored output for a novel (brief, world doc, chapter,
+    review, ...). The row itself is a stable handle; every editable snapshot
+    lives in ``ArtifactVersion``.
+    """
+
+    __tablename__ = "artifact"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[str] = mapped_column(
+        String(255), nullable=False, index=True
+    )  # Supabase auth user id (JWT 'sub' claim) — scopes artifacts per-user
+    novel_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("novel.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(100), nullable=False)  # see ARTIFACT_KINDS
+    current_version_number: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    # Relationships
+    novel: Mapped["Novel"] = relationship("Novel", back_populates="artifacts")
+    versions: Mapped[List["ArtifactVersion"]] = relationship(
+        "ArtifactVersion",
+        back_populates="artifact",
+        cascade="all, delete-orphan",
+        order_by="ArtifactVersion.version_number",
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<Artifact id={self.id!r} kind={self.kind!r} novel_id={self.novel_id!r} "
+            f"current_version_number={self.current_version_number!r}>"
+        )
+
+
+class ArtifactVersion(Base):
+    """
+    Immutable snapshot of an artifact's content. New content is always a new
+    version row (unique per ``artifact_id`` + ``version_number``); existing
+    rows are only ever mutated through ``approval_status`` transitions.
+    """
+
+    __tablename__ = "artifact_version"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    artifact_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("artifact.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    origin: Mapped[str] = mapped_column(
+        String(50), nullable=False
+    )  # writer | agent — see ARTIFACT_VERSION_ORIGINS
+    approval_status: Mapped[str] = mapped_column(
+        String(50), nullable=False, default="provisional"
+    )  # provisional | approved | discarded | superseded
+    source_context: Mapped[Optional[dict]] = mapped_column(
+        JSON
+    )  # metadata about the run/inputs that produced this version
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("artifact_id", "version_number"),
+    )
+
+    # Relationships
+    artifact: Mapped["Artifact"] = relationship(
+        "Artifact", back_populates="versions"
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<ArtifactVersion id={self.id!r} artifact_id={self.artifact_id!r} "
+            f"version_number={self.version_number!r} "
+            f"approval_status={self.approval_status!r}>"
+        )
+
+
+class WorkflowStage(Base):
+    """
+    One stage of the eight-step novel-creation workflow for a given novel.
+    Exactly one row per (novel, stage_type); ``position`` fixes the ordering.
+    """
+
+    __tablename__ = "workflow_stage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    novel_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("novel.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    stage_type: Mapped[str] = mapped_column(
+        String(100), nullable=False
+    )  # see WORKFLOW_STAGE_TYPES
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(50), nullable=False, default="locked"
+    )  # locked | in_progress | needs_review | approved
+    approved_version_id: Mapped[Optional[int]] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    __table_args__ = (
+        UniqueConstraint("novel_id", "stage_type"),
+    )
+
+    # Relationships
+    novel: Mapped["Novel"] = relationship("Novel", back_populates="stages")
+
+    def __repr__(self) -> str:
+        return (
+            f"<WorkflowStage id={self.id!r} novel_id={self.novel_id!r} "
+            f"stage_type={self.stage_type!r} status={self.status!r}>"
+        )
+
+
+class ApprovalEvent(Base):
+    """
+    Audit record of a writer approve/reject decision on a stage and/or a
+    specific artifact version. Append-only.
+    """
+
+    __tablename__ = "approval_event"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[str] = mapped_column(
+        String(255), nullable=False, index=True
+    )  # Supabase auth user id (JWT 'sub' claim) — scopes approvals per-user
+    novel_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("novel.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    stage_type: Mapped[Optional[str]] = mapped_column(String(100))
+    artifact_version_id: Mapped[Optional[int]] = mapped_column(Integer)
+    decision: Mapped[str] = mapped_column(
+        String(50), nullable=False
+    )  # approved | rejected — see APPROVAL_DECISIONS
+    note: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    # Relationships
+    novel: Mapped["Novel"] = relationship("Novel", back_populates="approvals")
+
+    def __repr__(self) -> str:
+        return (
+            f"<ApprovalEvent id={self.id!r} novel_id={self.novel_id!r} "
+            f"decision={self.decision!r}>"
+        )
+
+
+class UsageLedgerEntry(Base):
+    """
+    One metered provider call for billing/quotas. Entries may exist before a
+    run is tied to a novel (``novel_id`` nullable, e.g. agent exploration),
+    and move through reserve/settle/adjust/refund states.
+    """
+
+    __tablename__ = "usage_ledger_entry"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[str] = mapped_column(
+        String(255), nullable=False, index=True
+    )  # Supabase auth user id (JWT 'sub' claim) — scopes usage per-user
+    novel_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("novel.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    run_id: Mapped[Optional[str]] = mapped_column(
+        String(36), index=True
+    )  # groups entries produced by one logical generation run
+    provider: Mapped[str] = mapped_column(String(100), nullable=False)
+    model: Mapped[str] = mapped_column(String(100), nullable=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cached_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost: Mapped[Optional[float]] = mapped_column(Numeric(12, 6))
+    credits: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(
+        String(50), nullable=False, default="settled"
+    )  # reserved | settled | adjusted | refunded
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    # Relationships
+    novel: Mapped["Novel"] = relationship("Novel", back_populates="usage_entries")
+
+    def __repr__(self) -> str:
+        return (
+            f"<UsageLedgerEntry id={self.id!r} provider={self.provider!r} "
+            f"model={self.model!r} status={self.status!r}>"
         )

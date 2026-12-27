@@ -18,6 +18,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import novels
+from app.api import artifacts, stages
+from app.api import agent_runs
 from app.core.config import settings
 from app.db.init_db import init_db
 
@@ -30,9 +32,9 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="NovelEngine API",
     description=(
-        "REST API wrapping the NovelEngine LangGraph pipeline. "
-        "Phase 2: /generate enqueues an async Redis + RQ job and returns a "
-        "job id immediately; poll /api/novels/{id}/jobs/{job_id} for progress."
+        "REST API for the NovelEngine story workflow: manage novels and their "
+        "workflow stages, dispatch and poll single-agent runs (agent-runs), "
+        "track versioned artifacts with approvals, and export manuscripts."
     ),
     version="0.2.0",
 )
@@ -46,6 +48,9 @@ app.add_middleware(
 )
 
 app.include_router(novels.router)
+app.include_router(stages.router)
+app.include_router(artifacts.router)
+app.include_router(agent_runs.router)
 
 
 @app.on_event("startup")

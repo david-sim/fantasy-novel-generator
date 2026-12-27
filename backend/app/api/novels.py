@@ -1,5 +1,9 @@
 """
-REST API for novels, their chapters/characters/creatures, and generation.
+REST API for novels and their chapters/characters/creatures.
+
+Generation runs through the stage-based flow and the agent-runs API
+(``POST /api/novels/{id}/agent-runs``); the legacy autonomous generate
+pipeline was retired in favour of it.
 
 All endpoints are scoped to the authenticated user (``owner_id`` = the
 Supabase auth user id extracted from the request's JWT). A user can only
@@ -9,7 +13,6 @@ ever see or act on their own novels.
 from __future__ import annotations
 
 import logging
-import uuid
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -17,11 +20,12 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.auth import get_current_user_id
-from app.core.queue import get_queue
-from app.db.models import AgentLog, Chapter, Character, Creature, GenerationJob, Novel, engine
+from app.core.authz import require_owned
+from app.db.models import Chapter, Character, Creature, Novel, engine
 from app.services.export import (
     export_filename_stem,
     has_exportable_content,
+    render_docx,
     render_markdown,
     render_pdf,
 )
@@ -29,6 +33,11 @@ from app.services.export import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/novels", tags=["novels"])
+
+# Official Office Open XML content type for a Word .docx container.
+DOCX_MEDIA_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -90,38 +99,13 @@ class NovelDetail(NovelSummary):
     creatures: list[CreatureOut] = []
 
 
-class GenerateRequest(BaseModel):
-    initial_prompt: str = ""
-
-
-class GenerateResponse(BaseModel):
-    job_id: str
-    status: str
-
-
-class JobStatusResponse(BaseModel):
-    job_id: str
-    novel_id: int
-    status: str
-    error_message: Optional[str] = None
-    chapter_count: Optional[int] = None
-    feedback_score: Optional[int] = None
-    current_agent: Optional[str] = None
-    latest_log: Optional[str] = None
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
 def _get_owned_novel(session: Session, novel_id: int, owner_id: str) -> Novel:
-    novel = session.get(Novel, novel_id)
-    if novel is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Novel not found.")
-    if novel.owner_id != owner_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not your novel.")
-    return novel
+    return require_owned(session, Novel, novel_id, owner_id)
 
 
 # ---------------------------------------------------------------------------
@@ -192,83 +176,6 @@ def get_novel(
         return novel
 
 
-@router.post(
-    "/{novel_id}/generate",
-    response_model=GenerateResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-)
-async def generate_novel(
-    novel_id: int,
-    payload: GenerateRequest,
-    owner_id: str = Depends(get_current_user_id),
-) -> GenerateResponse:
-    """
-    Enqueue an async LangGraph generation job for this novel and return
-    immediately with a job id.
-
-    Phase 2: generation now runs in a separate ``rq worker`` process (see
-    ``app.worker``) instead of blocking this request for the full
-    multi-minute run. Poll ``GET /{novel_id}/jobs/{job_id}`` for progress and
-    the final result.
-    """
-    with Session(engine) as session:
-        _get_owned_novel(session, novel_id, owner_id)
-
-    job_id = str(uuid.uuid4())
-    with Session(engine) as session:
-        with session.begin():
-            session.add(GenerationJob(id=job_id, novel_id=novel_id, status="queued"))
-
-    get_queue().enqueue(
-        "app.worker.run_generation_job",
-        novel_id=novel_id,
-        initial_prompt=payload.initial_prompt,
-        job_id=job_id,
-        job_timeout="20m",
-    )
-
-    logger.info(
-        "[generate_novel] enqueued job_id=%s for novel_id=%s", job_id, novel_id
-    )
-
-    return GenerateResponse(job_id=job_id, status="queued")
-
-
-@router.get("/{novel_id}/jobs/{job_id}", response_model=JobStatusResponse)
-def get_job_status(
-    novel_id: int,
-    job_id: str,
-    owner_id: str = Depends(get_current_user_id),
-) -> JobStatusResponse:
-    """Return the current status/progress of a previously enqueued generation job."""
-    with Session(engine) as session:
-        _get_owned_novel(session, novel_id, owner_id)
-
-        job = session.get(GenerationJob, job_id)
-        if job is None or job.novel_id != novel_id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
-
-        latest_log = (
-            session.query(AgentLog)
-            .filter(AgentLog.novel_id == novel_id)
-            .order_by(AgentLog.run_at.desc())
-            .first()
-        )
-
-        return JobStatusResponse(
-            job_id=job.id,
-            novel_id=job.novel_id,
-            status=job.status,
-            error_message=job.error_message,
-            chapter_count=job.chapter_count,
-            feedback_score=job.feedback_score,
-            current_agent=latest_log.agent_name if latest_log else None,
-            latest_log=(
-                (latest_log.error_message or latest_log.output_summary) if latest_log else None
-            ),
-        )
-
-
 @router.get("/{novel_id}/export")
 def export_novel(
     novel_id: int,
@@ -276,17 +183,18 @@ def export_novel(
     owner_id: str = Depends(get_current_user_id),
 ) -> Response:
     """
-    Export a completed novel as a downloadable Markdown or PDF document.
+    Export a completed novel as a downloadable Markdown, DOCX or PDF document.
 
     Phase 3: reuses the Phase 1 owner-only authorization dependency and the
     same content structure (title, ordered chapters, character/creature lore
-    appendix) for both formats — Markdown is serialized directly, PDF is
-    rendered via Jinja2 -> WeasyPrint from the same data.
+    appendix) across formats — Markdown is serialized directly, DOCX is built
+    in memory with python-docx, and PDF is rendered via Jinja2 -> WeasyPrint
+    from the same data.
     """
-    if format not in ("markdown", "pdf"):
+    if format not in ("markdown", "docx", "pdf"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unsupported export format. Use 'markdown' or 'pdf'.",
+            detail="Unsupported export format. Use 'markdown', 'docx' or 'pdf'.",
         )
 
     with Session(engine) as session:
@@ -323,6 +231,16 @@ def export_novel(
                 media_type="text/markdown",
                 headers={
                     "Content-Disposition": f'attachment; filename="{filename_stem}.md"'
+                },
+            )
+
+        if format == "docx":
+            docx_bytes = render_docx(novel)
+            return Response(
+                content=docx_bytes,
+                media_type=DOCX_MEDIA_TYPE,
+                headers={
+                    "Content-Disposition": f'attachment; filename="{filename_stem}.docx"'
                 },
             )
 

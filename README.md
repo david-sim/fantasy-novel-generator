@@ -4,14 +4,12 @@ A multi-agent generative AI system that autonomously writes publication-grade
 fantasy novels. Powered by **LangGraph** for agent orchestration and
 **LangChain** for LLM calls.
 
-> **Architecture migration complete.** This repo has moved from a
-> single-container Streamlit + SQLite + ChromaDB app to a monorepo of a
-> **FastAPI backend** + **Next.js frontend** on **Supabase** (Postgres +
-> pgvector + Auth + Storage). The full proposal is tracked in
-> `docs/architecture-redesign.md` (see PR #3 — docs-only). This document
-> describes the architecture as of **Phase 3** of that migration (export +
-> polish, the final layer — see [Migration status](#migration-status)
-> below).
+> **Multi-agent authoring studio.** Beyond the generated-novel pipeline below,
+> this app is a multi-agent authoring studio for drafting, reviewing and
+> publishing novels. The current architecture lives in
+> [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); see also
+> [`docs/DESIGN_SPEC.md`](docs/DESIGN_SPEC.md) and
+> [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.md).
 
 ---
 
@@ -107,7 +105,11 @@ fantasy-novel-generator/
 ├── infra/
 │   └── legacy-aws-terraform/      # DEPRECATED — old ECS/RDS/EFS Terraform, kept for reference only
 ├── docs/
-│   └── architecture-redesign.md   # Full migration proposal
+│   ├── ARCHITECTURE.md            # Current architecture
+│   ├── DESIGN_SPEC.md             # Product design spec
+│   ├── REQUIREMENTS.md            # Requirements
+│   ├── SECURITY_AUDIT.md          # Security audit
+│   └── TEST_PLAN.md               # Test plan + QA evidence
 ├── docker-compose.yml             # Optional local dev: redis + pgvector postgres + api + worker
 └── .github/workflows/
     ├── backend.yml                # Install deps, pytest, worker import smoke test, Docker build
@@ -118,19 +120,12 @@ fantasy-novel-generator/
 
 ## Migration status
 
-| Area | Status |
-|---|---|
-| Monorepo layout (`backend/`, `frontend/`) | ✅ Phase 1 |
-| FastAPI REST API (list/detail novels, sync generate) | ✅ Phase 1 |
-| Postgres models + `owner_id` scoping | ✅ Phase 1 |
-| pgvector lore store (replaces ChromaDB) | ✅ Phase 1 |
-| Supabase Auth (Google OAuth) + JWT verification | ✅ Phase 1 |
-| Next.js frontend (library + detail pages) | ✅ Phase 1 |
-| Streamlit UI | ❌ Removed in Phase 1 |
-| Async job queue (Redis + RQ) + polling UI | ✅ Phase 2 |
-| Markdown / PDF export (WeasyPrint) | ✅ Phase 3 |
-| Frontend polish (library/detail layout, empty & loading states) | ✅ Phase 3 |
-| AWS Terraform (ECS/RDS/EFS) | ❌ Removed, see `infra/legacy-aws-terraform/` |
+The migration from the original Streamlit + SQLite + ChromaDB app to the
+FastAPI + Next.js + Supabase monorepo (Phase 1 API/persistence, Phase 2 async
+jobs, Phase 3 export + polish) is **complete**; the per-phase history is now
+historical only. The current architecture — including the multi-agent
+authoring studio layered on top — lives in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
 

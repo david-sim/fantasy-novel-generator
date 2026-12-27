@@ -50,20 +50,10 @@ def test_get_novel_requires_auth():
     assert response.status_code == 401
 
 
-def test_generate_requires_auth():
-    response = client.post("/api/novels/1/generate", json={"initial_prompt": ""})
-    assert response.status_code == 401
-
-
 def test_invalid_bearer_token_rejected():
     response = client.get(
         "/api/novels", headers={"Authorization": "Bearer not-a-real-jwt"}
     )
-    assert response.status_code == 401
-
-
-def test_job_status_requires_auth():
-    response = client.get("/api/novels/1/jobs/some-job-id")
     assert response.status_code == 401
 
 

@@ -5,10 +5,11 @@ import { createClient } from "@/lib/supabaseClient";
 import { downloadNovelExport, type ExportFormat } from "@/lib/api";
 
 /**
- * "Download Markdown" / "Download PDF" buttons for a completed novel
- * (Phase 3 export). Only rendered when the novel has at least one chapter
- * with generated content — the backend returns a 409 with a clear message
- * otherwise, which we surface here if it happens anyway (e.g. a stale page).
+ * "Download Markdown" / "Download PDF" / "Download DOCX" buttons for a
+ * completed novel (Phase 3 export). Only rendered when the novel has at least
+ * one chapter with generated content — the backend returns a 409 with a clear
+ * message otherwise, which we surface here if it happens anyway (e.g. a
+ * stale page).
  */
 export default function ExportButtons({
   novelId,
@@ -62,8 +63,19 @@ export default function ExportButtons({
         >
           {pending === "pdf" ? "Preparing…" : "Download PDF"}
         </button>
+        <button
+          className="rounded border border-gray-300 px-4 py-1.5 text-sm font-medium hover:bg-gray-100 disabled:opacity-50"
+          onClick={() => handleDownload("docx")}
+          disabled={pending !== null}
+        >
+          {pending === "docx" ? "Preparing…" : "Download DOCX"}
+        </button>
       </div>
-      {error && <p className="mt-2 text-sm text-red-700">{error}</p>}
+      {error && (
+        <p role="alert" className="mt-2 text-sm text-red-700">
+          {error}
+        </p>
+      )}
     </div>
   );
 }

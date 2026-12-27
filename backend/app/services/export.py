@@ -1,13 +1,15 @@
 """
 Shared novel-export rendering logic (Phase 3).
 
-Both the Markdown and PDF export endpoints (``app.api.novels``) build on the
-same content structure here — title, chapters in order with headings, and a
-character/creature lore appendix — so the two formats never drift apart.
+Both the Markdown, DOCX and PDF export endpoints (``app.api.novels``) build on
+the same content structure here — title, chapters in order with headings, and
+(for the text formats) a character/creature lore appendix — so the formats
+never drift apart.
 """
 
 from __future__ import annotations
 
+import io
 import re
 from pathlib import Path
 
@@ -107,3 +109,46 @@ def render_pdf(novel: Novel) -> bytes:
 
     html = render_html(novel)
     return HTML(string=html).write_pdf()
+
+
+def render_docx(novel: Novel) -> bytes:
+    """Render the novel to a Word (.docx) document, built entirely in memory.
+
+    ``python-docx`` is imported lazily (the same trick WeasyPrint gets above)
+    so importing this module — and therefore the FastAPI app — never needs the
+    package to be present unless the DOCX export path is actually used.
+
+    The manuscript body mirrors ``render_markdown``'s ordering (title, optional
+    genre/tone line, optional synopsis, then chapters in ``chapter_number``
+    order); the character/creature lore appendix is left out on purpose, since
+    a Word export is meant to be an editable draft of the prose itself.
+    """
+    import docx
+
+    document = docx.Document()
+
+    document.add_heading(novel.title, level=1)
+
+    subtitle_bits = [bit for bit in (novel.genre, novel.tone) if bit]
+    if subtitle_bits:
+        document.add_paragraph(" — ".join(subtitle_bits))
+    if novel.synopsis:
+        document.add_paragraph(novel.synopsis)
+
+    chapters = sorted(novel.chapters, key=lambda chapter: chapter.chapter_number)
+    for chapter in chapters:
+        heading = f"Chapter {chapter.chapter_number}"
+        if chapter.title:
+            heading += f": {chapter.title}"
+        document.add_heading(heading, level=2)
+
+        # Blank lines separate prose paragraphs; single newlines inside a
+        # paragraph are only soft wraps, so collapse them to spaces.
+        for block in re.split(r"\n\s*\n", (chapter.content or "").strip()):
+            text = " ".join(part.strip() for part in block.splitlines() if part.strip())
+            if text:
+                document.add_paragraph(text)
+
+    buf = io.BytesIO()
+    document.save(buf)
+    return buf.getvalue()

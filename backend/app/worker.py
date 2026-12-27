@@ -1,5 +1,5 @@
 """
-RQ worker entrypoint for NovelEngine's async generation jobs (Phase 2).
+RQ worker entrypoint for NovelEngine's async agent jobs.
 
 Runs as a separate, always-on process alongside the FastAPI API in
 production (e.g. a second Render/Fly.io service built from the same image):
@@ -10,12 +10,10 @@ Equivalently, the RQ CLI can be pointed at the same queue:
 
     cd backend && rq worker novel-generation --url $REDIS_URL
 
-Phase 1 -> Phase 2: ``POST /api/novels/{id}/generate`` no longer calls
-``execute_graph()`` synchronously. Instead it enqueues
-``run_generation_job`` here and returns a job id immediately. The call to
-``execute_graph`` itself — and the whole LangGraph pipeline in
-``app.agents`` — is unchanged; only *how* it's invoked and how its progress
-is tracked have changed.
+Generation runs through the stage-based flow: the agent-runs API
+(``app.api.agent_runs``) enqueues ``run_agent_job`` here and progress is
+tracked via ``AgentRun`` rows. (The legacy autonomous ``run_generation_job``
+/ ``execute_graph`` pipeline was retired in SEC-01.)
 
 This module must stay import-safe (no network calls at import time) so it
 can double as a CI smoke test via ``python -c "import app.worker"`` — Redis
@@ -24,15 +22,14 @@ connections are lazy and are not opened until a job actually runs.
 
 from __future__ import annotations
 
-import asyncio
 import logging
+import os
 
-from rq import Worker, get_current_job
+from rq import Worker
 from sqlalchemy.orm import Session
 
-from app.agents.graph import execute_graph
 from app.core.queue import get_queue, get_redis_connection
-from app.db.models import Chapter, GenerationJob, engine
+from app.db.models import AgentRun, engine
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,62 +38,76 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def _update_job(job_id: str, **fields: object) -> None:
-    """Patch a ``GenerationJob`` row in place. Safe to call from the worker process."""
+def _update_agent_run(run_id: str, **fields: object) -> None:
     with Session(engine) as session:
         with session.begin():
-            job = session.get(GenerationJob, job_id)
-            if job is None:
-                logger.warning("[worker] GenerationJob %s not found while updating", job_id)
+            run = session.get(AgentRun, run_id)
+            if run is None:
                 return
             for key, value in fields.items():
-                setattr(job, key, value)
+                setattr(run, key, value)
 
 
-def run_generation_job(novel_id: int, initial_prompt: str = "") -> None:
-    """
-    RQ task body: run the LangGraph setup + Chapter 1 pipeline for a novel
-    and keep its ``GenerationJob`` row up to date.
+def run_agent_job(run_id: str, novel_id: int, agent_id: str, mode: str | None = None, instruction: str = "", selected_text: str | None = None) -> None:
+    import inspect
 
-    Per-node progress (current agent, output/error summaries) is already
-    captured by the ``AgentLog`` rows each agent node writes as it runs
-    (keyed by ``novel_id``) — this function only tracks overall job
-    status/result, read together with the latest ``AgentLog`` by the
-    ``GET /api/novels/{id}/jobs/{job_id}`` endpoint.
-    """
-    job = get_current_job()
-    job_id = job.id if job is not None else None
+    from app.agents import tasks
+    from app.agents.prompts import get_prose_defaults
+    from app.services.usage import can_spend, credits_for_tokens, record_usage
 
-    if job_id is None:
-        # Should never happen when enqueued via app.core.queue.get_queue(),
-        # but guard against being called outside of an RQ worker context.
-        logger.error("[worker] run_generation_job invoked with no active RQ job")
-        raise RuntimeError("run_generation_job must be run inside an RQ worker")
-
-    logger.info("[worker] starting job_id=%s novel_id=%s", job_id, novel_id)
-    _update_job(job_id, status="running")
-
+    _update_agent_run(run_id, status="running")
     try:
-        final_state = asyncio.run(
-            execute_graph(novel_id=novel_id, initial_prompt=initial_prompt)
-        )
-    except Exception as exc:  # noqa: BLE001 - we want to record *any* failure
-        logger.exception("[worker] job_id=%s failed", job_id)
-        _update_job(job_id, status="failed", error_message=str(exc))
+        fn = getattr(tasks, agent_id, None)
+        if fn is None:
+            raise ValueError(f"Unknown agent '{agent_id}'.")
+        params = inspect.signature(fn).parameters
+        kwargs: dict = {"instruction": instruction}
+        if "selected_text" in params and selected_text:
+            kwargs["selected_text"] = selected_text
+        if "mode" in params and mode:
+            kwargs["mode"] = mode
+        if "novel_id" in params and novel_id:
+            kwargs["novel_id"] = novel_id
+        if "prose_config" in params:
+            kwargs["prose_config"] = get_prose_defaults()
+        allowance = int(os.getenv("AGENT_ALLOWANCE_CREDITS", "1000"))
+        with Session(engine) as session:
+            run = session.get(AgentRun, run_id)
+            owner_id = run.owner_id if run is not None else None
+            # Budget is enforced before the model is invoked (SEC-02).
+            if owner_id is not None and not can_spend(session, owner_id, allowance, 1):
+                run.status = "failed"
+                run.error_message = "AI allowance exceeded."
+                session.commit()
+                logger.warning(
+                    "Agent run %s rejected: AI allowance exceeded (owner=%s, allowance=%s credits).",
+                    run_id,
+                    owner_id,
+                    allowance,
+                )
+                return
+        result = fn(**kwargs)
+        _update_agent_run(run_id, status="succeeded", result=result)
+        usage = result.get("usage", {}) if isinstance(result, dict) else {}
+        input_tokens = int(usage.get("input_tokens") or 0)
+        output_tokens = int(usage.get("output_tokens") or 0)
+        credits = credits_for_tokens(input_tokens, output_tokens)
+        with Session(engine) as session:
+            run = session.get(AgentRun, run_id)
+            record_usage(
+                session,
+                owner_id=run.owner_id,
+                novel_id=novel_id,
+                run_id=run_id,
+                provider=os.getenv("LLM_PROVIDER", "openai"),
+                model=os.getenv("LLM_MODEL", "gpt-4o"),
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                credits=credits,
+            )
+    except Exception as exc:  # noqa: BLE001
+        _update_agent_run(run_id, status="failed", error_message=str(exc))
         raise
-
-    with Session(engine) as session:
-        chapter_count = (
-            session.query(Chapter).filter(Chapter.novel_id == novel_id).count()
-        )
-
-    _update_job(
-        job_id,
-        status="succeeded",
-        chapter_count=chapter_count,
-        feedback_score=final_state.get("feedback_score", 0),
-    )
-    logger.info("[worker] job_id=%s complete", job_id)
 
 
 def main() -> None:

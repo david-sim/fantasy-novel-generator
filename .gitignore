@@ -32,6 +32,9 @@ infra/legacy-aws-terraform/terraform.tfstate
 infra/legacy-aws-terraform/terraform.tfstate.backup
 infra/legacy-aws-terraform/*.tfplan
 
+# Harness / agent runtime state
+.harness/
+
 # IDE / OS
 .vscode/
 .idea/
