@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool  # noqa: E402
 
 from app.api import stages as stages_api  # noqa: E402
 from app.core.auth import get_current_user_id  # noqa: E402
-from app.db.models import Novel, Series, WorkflowStage  # noqa: E402
+from app.db.models import Artifact, ArtifactVersion, Novel, Series, WorkflowStage  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services.workflow import STAGE_AGENT_MAP, STAGE_LABELS, STAGE_TYPES  # noqa: E402
 
@@ -40,7 +40,9 @@ def novel_id(monkeypatch):
         poolclass=StaticPool,
         connect_args={"check_same_thread": False},
     )
-    for table in (Series.__table__, Novel.__table__, WorkflowStage.__table__):
+    # Artifact/ArtifactVersion back the ADR-012 approved_version_id resolution
+    # the approve endpoint now performs.
+    for table in (Series.__table__, Novel.__table__, Artifact.__table__, ArtifactVersion.__table__, WorkflowStage.__table__):
         table.create(engine)
     with Session(engine) as session:
         novel = Novel(owner_id=OWNER, title="Test Novel")

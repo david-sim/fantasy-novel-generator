@@ -19,6 +19,8 @@ class VersionCreate(BaseModel):
     content: str
     origin: str = "writer"
     approval_status: str = "provisional"
+    # ADR-012 provenance (e.g. {"run_id": ...}) recorded with the snapshot.
+    source_context: dict | None = None
 
 
 @router.post("/novels/{novel_id}/artifacts", status_code=201)
@@ -44,15 +46,37 @@ def list_artifacts(novel_id: int, owner_id: str = Depends(get_current_user_id)):
 def create_version(artifact_id: int, payload: VersionCreate, owner_id: str = Depends(get_current_user_id)):
     with Session(engine) as session:
         artifact = require_owned(session, Artifact, artifact_id, owner_id)
-        version = snapshot(session, artifact.id, payload.content, payload.origin, payload.approval_status)
+        version = snapshot(
+            session,
+            artifact.id,
+            payload.content,
+            payload.origin,
+            payload.approval_status,
+            payload.source_context,
+        )
         return {"id": version.id, "version_number": version.version_number}
 
 
 @router.get("/artifacts/{artifact_id}/versions")
 def get_versions(artifact_id: int, owner_id: str = Depends(get_current_user_id)):
+    """List an artifact's versions with content (ADR-012 / ARCH §4.5).
+
+    Accepted candidates must be readable back for display and downstream
+    retrieval, so each entry now carries ``content`` and ``source_context``
+    alongside the existing metadata fields.
+    """
     with Session(engine) as session:
         require_owned(session, Artifact, artifact_id, owner_id)
-        return [{"version_number": v.version_number, "origin": v.origin, "approval_status": v.approval_status} for v in list_versions(session, artifact_id)]
+        return [
+            {
+                "version_number": v.version_number,
+                "origin": v.origin,
+                "approval_status": v.approval_status,
+                "content": v.content,
+                "source_context": v.source_context,
+            }
+            for v in list_versions(session, artifact_id)
+        ]
 
 
 @router.post("/artifacts/{artifact_id}/versions/{version_number}/restore")

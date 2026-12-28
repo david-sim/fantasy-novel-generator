@@ -287,6 +287,13 @@ ARTIFACT_KINDS = (
     "style_sheet",
     "checklist",
     "manuscript",
+    # ADR-012 (docs/ARCHITECTURE.md §4.5): accept→persist containers for the
+    # connected Story Studio flow. `canon` holds the accepted world/cast
+    # document, `plan` the accepted story-design plan, and `final_review` the
+    # author's final-checks record.
+    "canon",
+    "plan",
+    "final_review",
 )
 
 ARTIFACT_VERSION_ORIGINS = ("writer", "agent")

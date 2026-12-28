@@ -1,11 +1,13 @@
 # Fantasy Novel Writing Studio — Architecture
 
 **Status:** Draft for architecture
-**Version:** 0.2
+**Version:** 0.3
 **Date:** 2026-12-28
 **Product name:** Fantasy Novel Writing Studio (working title)
 **Related requirements:** [`REQUIREMENTS.md`](REQUIREMENTS.md), [`DESIGN_SPEC.md`](DESIGN_SPEC.md)
 
+> **Change (v0.3):** added §4.5 (artifact `kind` contract and accept→persist→retrieve wiring for REQ-029/REQ-033/REQ-036), §6.1 (output-schema strict-mode contract and lint, ADR-011), the standing architect definition-of-done checklist (§9), and ADR-011/ADR-012.
+>
 > **Change (v0.2):** added §4.1–§4.4 — the workflow stage state machine (first stage `in_progress` on creation; `approve_stage` locked/approved guard; invariants), the single source of truth for the stage→agent/mode mapping exposed via `GET /api/novels/{id}/stages`, the API deltas, and a verification plan for REQ-029–REQ-036.
 
 ## 1. Overview
@@ -110,7 +112,7 @@ Logical resource contract (evolve the current routes; not an approved OpenAPI sc
 | `GET/POST /api/stories` | List only the current user's stories; create standalone book or series/book. |
 | `GET/PATCH/DELETE /api/stories/{id}` | Retrieve/update/delete only after a server-side ownership check. |
 | `GET/POST /api/stories/{id}/artifacts` | List/create artifacts scoped to the story; never accept arbitrary owner IDs from the client. |
-| `GET /api/artifacts/{id}/versions` | Return versions only if the caller owns the parent story. |
+| `GET /api/artifacts/{id}/versions` | Return versions only if the caller owns the parent story. Each version object carries `content` (and `source_context`) so an accepted artifact can be read back for display and for downstream retrieval (see §4.5). |
 | `POST /api/artifacts/{id}/approve` | Create an approval event for a specific version; stage-gate checks are server-side. |
 | `POST /api/stories/{id}/agent-runs` | Validate action, stage, context IDs, entitlement, budget, and user authorization; enqueue run and return `202` with a run ID. |
 | `GET /api/agent-runs/{id}` | Return status, safe activity summaries, output references, and usage; no private reasoning. |
@@ -184,6 +186,73 @@ Optional defense-in-depth (not required by the approved requirements): the API m
 - UI reachability: an end-to-end test starts the mapped agent at each unlocked stage and exercises all 6 agents; a source/grep check finds no `agent_id` literal in the novel-detail UI beyond the served mapping (REQ-036).
 - Manual-start: load/navigate/approve without pressing Start/Ask and assert no run is created; pressing Start creates exactly one run for the mapped agent/mode (REQ-031).
 
+### 4.5 Artifact kinds, acceptance, and retrieval (accept→persist)
+
+REQ-033 requires every run to return a candidate that changes nothing until the author accepts it; REQ-029/REQ-036 require the next stage's agent to actually use what was accepted. The reproduction defects are (1) "Accept" in the panel is UI-local — it never calls the artifacts API, so an accepted brief/canon/plan is lost on reload and invisible to the next agent; and (2) `tasks.py` never populates the `approved_brief`/`approved_canon`/`approved_plan` inputs its agents declare (only vector `retrieved_canon` is assembled). This section fixes the contract end-to-end (ADR-012).
+
+**Artifact `kind` per stage/agent.** "Accept" persists the accepted candidate (or findings) as an `ArtifactVersion` of a fixed kind. The existing `Artifact`/`ArtifactVersion`/`WorkflowStage` rows and the `POST /novels/{id}/artifacts` + `POST /artifacts/{id}/versions` routes already exist; only the wiring and two kind values are added.
+
+| Stage (`stage_type`) | Agent | Accept persists → artifact `kind` | Feeds forward as |
+|---|---|---|---|
+| `creative_brief` | `brief_coach` | `brief` | `approved_brief` |
+| `world_and_cast` | `world_and_cast_builder` | `canon` ⚠ *new kind* | `approved_canon` |
+| `story_design` | `story_architect` | `plan` ⚠ *new kind* | `approved_plan` |
+| `draft` | `drafting_partner` | `manuscript` (existing `Chapter` rows) | `manuscript_context` |
+| `structural_review` | `story_editor` | `review` (findings) | record only; applied edits → manuscript |
+| `editorial_passes` | `story_editor` | `review` (line-copy suggestions) | record only; applied edits → manuscript |
+| `publication_preparation` | `publication_readiness_advisor` | `checklist` | — |
+| `final_checks` | — (author gate) | `final_review` ⚠ *new kind* | — |
+
+Extend `ARTIFACT_KINDS` in `models.py` with `canon`, `plan`, and `final_review` (the remaining kinds already exist: `brief`, `review`, `checklist`, `manuscript`, `chapter`, `scene`, `world`, `character`, `outline`, `style_sheet`). The world/cast proposal is heterogeneous (characters, places, factions, magic, creatures), so a **single `canon` document** is the first-release container; per-record `world`/`character` splitting remains a later refinement, and the vector Story Bible (`LoreEmbedding`) stays the typed retrieval index.
+
+**Accept (persist) vs Approve (stage) — REQ-033.** These are two distinct decisions:
+
+1. **Accept** = persist the candidate as a new `ArtifactVersion` (find-or-create the artifact for `(novel_id, kind)`, then `create_version`). Origin is `agent` (provenance) with `approval_status: "provisional"`; `source_context` carries `{run_id}`. Accepting changes no stage status and does not mark anything `approved` (REQ-008, REQ-033). The author may accept, then edit (saving a later `writer` version), or discard (no version is written).
+2. **Approve (stage)** = the existing `approve_stage` decision. At approve time the server resolves the stage's accepted working version for its kind and records it in `WorkflowStage.approved_version_id`. This version — not "latest timestamp" — is what downstream stages retrieve. Approving a stage with no accepted artifact is still allowed for author-only/empty stages, but stages with a mapped agent should normally have an accepted version to record.
+
+**Retrieval for the next stage.** A server-side helper resolves the approved artifact content by kind:
+
+```
+get_approved_artifact(novel_id, kind) -> str | None
+# Resolve via WorkflowStage.approved_version_id when the owning stage is approved,
+# else the artifact's current version; else None.
+```
+
+`tasks.py` is extended so each agent's declared inputs are populated from approved artifacts (not only vector retrieval): `world_and_cast_builder` reads `approved_brief`; `story_architect` reads `approved_brief` + `approved_canon`; `drafting_partner` reads `approved_brief` + `approved_plan` + `approved_canon` + manuscript context; `story_editor` reads `approved_brief` + `approved_canon` + `approved_plan` + `manuscript_version`; `publication_readiness_advisor` reads `route`, `manuscript_version`, and current `checklist` state. These are passed as data (untrusted), consistent with the prompt-injection controls in §5.
+
+**Backend additions (design-only; not implemented here):**
+
+- `get_approved_artifact(novel_id, kind)` helper (new `app/services/artifacts.py`, or extended `retrieval.py`).
+- `approve_stage` / `POST …/stages/{stage_type}/approve` resolves and stores `approved_version_id` from the stage's accepted artifact (additive, optional body field; server resolves when omitted).
+- `GET /artifacts/{id}/versions` responses include `content` (and `source_context`) so accepted content can be read back for display and for downstream retrieval; currently they return metadata only.
+- Optional: `create_version` accepts `source_context` to record `{run_id}` provenance.
+- Frontend (`lib/api.ts`) needs `createArtifact` / `listArtifacts` / `createArtifactVersion` / `getArtifactVersions` client functions; the panel's Accept handler calls these (see `DESIGN_SPEC.md` §3.11) instead of writing to local state.
+
+### 4.6 End-to-end walkthrough and verification (REQ-029/REQ-033/REQ-036)
+
+The happy path below is the acceptance driver. Each row states what is persisted, what feeds forward, what the author sees, and the acceptance criteria (AC).
+
+| # | Transition | Persisted | Feeds forward | Author sees | Acceptance criteria |
+|---|---|---|---|---|---|
+| 0 | Create novel | 8 `WorkflowStage` rows: `creative_brief` `in_progress`, 2–8 `locked`; no run, no artifact | — | Rail: first stage in progress, rest locked | No LLM call; statuses `[in_progress, locked×7]`; zero runs (REQ-030). |
+| 1 | Ask `brief_coach` | `AgentRun` (queued→succeeded) with structured `result` | — | Questions + enhanced-brief candidate, unapplied | Exactly one run for `brief_coach`; source brief byte-identical (REQ-031/REQ-033); no 400 (ADR-011). |
+| 2 | Accept brief | `Artifact(kind=brief)` + `ArtifactVersion(origin=agent, provisional, source_context:{run_id})` | — | "Accepted — saved as brief v1"; stage still `in_progress` | A `brief` version exists; stage status unchanged by Accept (REQ-033). |
+| 3 | Approve `creative_brief` | `approved_version_id` → accepted brief version | `approved_brief` for stages 2/3/4/5 | Stage turns `approved`; `world_and_cast` unlocks (`in_progress`) | `approved_version_id` points at the accepted version; successor promoted (REQ-032). |
+| 4 | Ask `world_and_cast_builder` | `AgentRun` with proposed records | `approved_brief` included in its input | Proposed records/canon, provisional | Run input contains the approved brief text; proposals mutate nothing (REQ-013, REQ-033). |
+| 5 | Accept canon | `Artifact(kind=canon)` + version (provisional) | — | Records accepted into canon notes (provisional, not `approved`) | `canon` version exists; stage status unchanged (REQ-033). |
+| 6 | Approve `world_and_cast` | `approved_version_id` → canon version | `approved_canon` for stages 3/4/5 | `story_design` unlocks | `approved_version_id` points at canon version (REQ-032). |
+| 7 | Ask `story_architect` | `AgentRun` with plan | `approved_brief` + `approved_canon` | Series direction/outline/grid, unapplied | Run input contains approved brief + canon (REQ-013). |
+| 8 | Accept plan → Approve | `Artifact(kind=plan)`; `approved_version_id` on approve | `approved_plan` for stages 4/5 | Plan persisted, then `draft` unlocks | `plan` version exists; approve records its version (REQ-032/REQ-033). |
+| 9 | Draft / review / readiness | manuscript (`Chapter`), `review`, `checklist` in turn; each Accept persists, Approve records version | manuscript context & findings downstream | Candidates → accept → approve per stage | Same accept→persist→approve loop holds for stages 4–7 (REQ-029/REQ-033/REQ-036). |
+| 10 | `final_checks` | `final_review` (author record); Approve completes pipeline (no successor) | — | Final review recorded; pipeline complete | Record persists to `final_review`; Approve completes with no successor (REQ-020, REQ-032). |
+
+Standing verification assertions (also in §9):
+
+- **Accept persists:** for `brief`, `canon`, `plan` (and one `review`, one `checklist`), drive run → Accept → assert the version row has the expected `kind`, content == accepted candidate (normalized), `origin=agent`, and stage status unchanged (REQ-033).
+- **Retrieve feeds forward:** accept+approve the brief, start `world_and_cast_builder`, capture (test `invoke`/manifest) that its input holds the approved brief; repeat for `story_architect` (brief+canon) and `drafting_partner` (brief+plan+canon). Assert owner scope — no cross-novel artifact.
+- **Approve records version:** after Accept→Approve, `approved_version_id` points at the accepted version; editing upstream and re-approving versions the artifact and marks downstream `needs_review` without rewriting (REQ-027).
+- **Strict-mode/schema lint (ADR-011):** no 400 across all six agents (Architecture §9).
+
 ## 5. Auth and threat model
 
 **Authentication:** Supabase session JWT verified server-side in `backend/app/core/auth.py`; the `sub` claim becomes the ownership scope for every entity, vector query, job, and object download. Credentials stay server-side.
@@ -238,6 +307,19 @@ Prompt-config additions (v0.3):
 
 The current node files (`backend/app/agents/nodes/*.py` with embedded prompts and the `world_architect/creature_architect/character_agent/plot_agent/scene_writer/red_team_auditor/prose_stylist/orchestrator` names) are remapped to the author-controlled six-agent roster in `DESIGN_SPEC.md` §4.2 (Brief Coach, World and Cast Builder, Story Architect, Drafting Partner, Story Editor, Publication Readiness Advisor), with their prompts moved into `prompts.json`.
 
+### 6.1 Output-schema strict-mode contract (ADR-011)
+
+`output_schema` nodes are consumed by `provider._pydantic_type` → `create_model("AgentOutput", …)` → OpenAI `with_structured_output`. The provider's **strict** `response_format` (Structured Outputs) rejects the current pydantic-derived JSON Schema with HTTP 400: it requires every node to declare `type`, every object to declare `properties` + `required` + `additionalProperties: false`, and every array to declare typed `items`. The current mapping (bare `dict` for `{"type":"object"}` nodes, `List[dict]` for `{"type":"array","items":{"type":"object"}}`) emits object items as `{"type":"object"}` without `additionalProperties:false`, and an `AgentOutput` root without `additionalProperties:false`; list-of-record fields (`records`, `relationship_changes`, `outline`, `scene_cards`, `options`, `continuity_findings`, `developmental_issues`, `line_copy_suggestions`, `prose_consistency_findings`, `checklist`) are the ones strict mode rejects.
+
+The contract is therefore:
+
+1. **Relax strict mode** — invoke `with_structured_output(..., method="function_calling")` (non-strict) rather than the strict `response_format` JSON-schema path. Function calling validates types (arrays stay arrays; scalar vs list-of-string vs list-of-object stays distinct) without imposing strict's "every property required" rule, which is incompatible with creative sub-fields that are optional by design (optional POV/tense/scene cards, optional relationship links).
+2. **Emit hygienic schemas anyway** — `_build_output_model` sets `ConfigDict(extra="forbid")` (so `additionalProperties:false` appears on every object node) and list-of-record items are `{"type":"object","additionalProperties":false}` (typed, but no required sub-properties). This keeps the schema valid for both function calling and strict mode, so a future operator who re-enables strict mode does not silently ship 400s.
+3. **The renderer is the compatibility layer** — the frontend normalizers already accept `string[] | object[]` and scalar fallbacks (`DESIGN_SPEC.md` §4.4, `frontend/lib/api.ts` `normalize*`). Rigid per-item sub-schemas are therefore **not** required and are rejected (they would over-constrain creative fields). Extra keys / omitted optional sub-fields are tolerated by the normalizers, never by the schema.
+4. **Standing lint** (§9) verifies, on every `prompts.json` change, that each `output_schema` node carries `type`, arrays carry typed `items`, and objects carry `additionalProperties:false`.
+
+Malformed-output behavior is unchanged policy: schema/lint failures fail the run safe (status `failed`, safe error), never overwrite approved content, and are surfaced as a retryable run (REQ-017/NFR-011).
+
 ## 7. ADR summary
 
 From `DESIGN_SPEC.md` §10, plus the prompt-config ADR:
@@ -254,6 +336,8 @@ From `DESIGN_SPEC.md` §10, plus the prompt-config ADR:
 | ADR-008 | Use the current repo's Next.js/FastAPI/Postgres/pgvector/Redis pattern as a candidate baseline, not a binding vendor commitment. | Limits unnecessary redesign while allowing provider, privacy, and scale review. |
 | ADR-009 | Agent prompts and skills live in a versioned config file (`prompts.json`) loaded by nodes, not embedded in code. | Separates policy from code; enables reviewable, versioned prompt changes; enforces per-agent skill allowlists (REQ-028). |
 | ADR-010 | The stage→agent/mode mapping is a single backend constant (`STAGE_AGENT_MAP` in `workflow.py`) exposed via `GET /api/novels/{id}/stages`; `prompts.json` remains authoritative only for prompt content and the per-agent mode set. | One source of truth avoids frontend/backend drift, lets the REQ-029 coverage test assert a single table, and keeps product wiring out of prompt content. Additive GET field; no new endpoint. Alternatives (shared frontend map; `prompts.json` `stages`) were rejected for drift and for mixing binding into prompt content that uses display names rather than `stage_type` identifiers. |
+| ADR-011 | **Structured output:** use relaxed, function-calling structured output (non-strict), not OpenAI strict `response_format` JSON-schema mode; emit hygienic schemas (`extra="forbid"`, typed `items`, `{"type":"object","additionalProperties":false}` for list-of-record items); let the tolerant frontend normalizers absorb shape variance; add a standing schema lint. | Removes the recurring 400s without over-constraining creative fields. Strict mode's "all properties required" rule conflicts with optional creative sub-fields and would degrade conformance; the renderer (which already accepts `string[]|object[]` and scalar fallbacks) is the compatibility layer. Rejected: (a) full strict schemas (rigid, conform-to-schema risk), (c) drop structured output + manual JSON parse (brittle, high maintenance). |
+| ADR-012 | **Accept→persist:** "Accept" persists the candidate as an `ArtifactVersion` of a fixed `kind` per stage/agent via the existing artifacts API; "Approve stage" remains separate and records the accepted working version as `approved_version_id`; downstream stages resolve `get_approved_artifact(novel_id, kind)` and feed it into agent inputs. New kinds `canon`, `plan`, `final_review`. | Makes the flow connected (REQ-029/033/036): accepted brief/canon/plan becomes durable and retrievable, instead of being UI-local. Accept ≠ Approve is preserved (REQ-033). Rejected: persisting on Approve only (candidate edit-ability lost), or implicit "latest timestamp" resolution (provenance/approval must be explicit, REQ-009/REQ-014). |
 
 ## 8. Open architecture gates
 
@@ -266,3 +350,30 @@ Mirrored from `REQUIREMENTS.md` §9; none is resolved by this document:
 - **RPO/RTO, availability, scale, and retention periods** — define measurable service targets (numeric RPO/RTO remain open).
 - **Canceled-subscription access and deletion time** — decide access grace/read-only behavior and publish retention/deletion policy.
 - **Future training-sharing preference** — exclude from MVP; revisit only after provider capability and consent design are confirmed.
+
+## 9. Architect definition of done (standing checklist)
+
+This is a **reusable, standing** definition of done that the architect (and QA) must apply to every Story Studio design/sign-off and to every `prompts.json`/flow change. It amends the harness process: treat the two items as mandatory gates before an architecture sign-off on agent output or workflow wiring. (See `DESIGN_SPEC.md` §12.1 for the corresponding UI checklist.)
+
+### (i) Output-schema schema lint + live conformance (ADR-011)
+
+For every agent in `prompts.json`:
+
+- [ ] Every `output_schema` node declares a `type` (`string`/`integer`/`number`/`boolean`/`array`/`object`); no legacy plain-string node produces a typeless schema.
+- [ ] Every `object` node declares `additionalProperties: false` (emitted via `ConfigDict(extra="forbid")`) and `properties`; the `AgentOutput` root is included.
+- [ ] Every `array` node declares a typed `items`; list-of-record `items` is `{"type":"object","additionalProperties":false}` (typed, but no required sub-properties — the renderer is the compatibility layer).
+- [ ] List-of-record fields are not given rigid `required` per-item sub-schemas (creative sub-fields stay optional).
+- [ ] Structured output is invoked via function calling (non-strict), not the strict `response_format` path.
+- [ ] A live smoke call per agent (one run per agent across the six agents, or a mocked `invoke`) returns a structured result with **no 400** and no "must have a 'type' key" / "additionalProperties is required to be supplied and to be false" error.
+- [ ] A failing run surfaces a safe retryable error and never overwrites approved content.
+
+### (ii) End-to-end user-flow validation incl. accept→persist→retrieve
+
+- [ ] Create novel → `creative_brief` `in_progress`, stages 2–8 `locked`, zero runs (REQ-030).
+- [ ] Accept persists: for `brief`, `canon`, `plan` (and one `review`, one `checklist`), Accept writes an `ArtifactVersion` (correct `kind`, content, `origin=agent`) and changes no stage status (REQ-033).
+- [ ] Approve records `approved_version_id` pointing at the accepted version and promotes exactly one successor (REQ-032).
+- [ ] Retrieve feeds forward: the next agent's inputs contain the approved artifact (`brief`→`world_and_cast_builder`, `brief`+`canon`→`story_architect`, `brief`+`plan`+`canon`→`drafting_partner`), owner-scoped, no cross-novel leak (REQ-013, NFR-006).
+- [ ] Acceptance criteria of the §4.6 walkthrough and `DESIGN_SPEC.md` §3.11 hold for every transition.
+- [ ] No agent run exists that was not author-started (REQ-031); all six agents reachable (REQ-036).
+
+Each item records its evidence via `harness_task add_evidence` (kind `audit`, verdict PASS) before the architecture task is marked complete.

@@ -3,9 +3,11 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createClient } from "@/lib/supabaseClient";
 import {
+  acceptArtifactKindFor,
   agentDisplayName,
   approveStage,
   createAgentRun,
+  getAcceptedArtifact,
   getAgentRun,
   humanizeIdentifier,
   modePresentation,
@@ -14,6 +16,7 @@ import {
   normalizeGenericResult,
   normalizeReadinessChecklist,
   normalizeWorldCastProposals,
+  persistAcceptedArtifact,
   type AgentRunStatus,
   type Stage,
   type StageStatus,
@@ -43,7 +46,12 @@ import { StoryEditorResults } from "./ReviewPanel";
  *    `needs_review` only (REQ-032). Approving is separate from accepting a
  *    candidate (UI-ADR-3).
  * 4. Result region: a dedicated renderer per served `agent_id`, with a
- *    tolerant generic fallback for agents served later.
+ *    tolerant generic fallback for agents served later. "Accept" persists the
+ *    candidate through the artifacts API — find-or-create the stage's artifact
+ *    kind, then write a provisional version (UI-ADR-4, REQ-033) — never to
+ *    component state, and it never changes the stage status. On mount the
+ *    panel rehydrates the stage's accepted artifact from the server (UI-ADR-5)
+ *    so a reload shows the author's accepted work (DESIGN_SPEC §3.11).
  * 5. Run status strip: queued/running/succeeded/failed via polling
  *    `GET /api/agent-runs/{run_id}`, announced through an aria-live region.
  *
@@ -144,6 +152,112 @@ const RUN_STATUS_LABELS: Record<AgentRunStatus, string> = {
 };
 
 /* --------------------------------------------------------------------------
+ * Accept → persist (DESIGN_SPEC §3.11, UI-ADR-4/5, ADR-012, REQ-033).
+ * Accepting a candidate writes it to the artifacts API instead of component
+ * state: find-or-create the novel's artifact for the stage's kind
+ * (`POST /api/novels/{id}/artifacts` + `POST /api/artifacts/{id}/versions`
+ * with origin "agent", approval_status "provisional" and source_context
+ * {run_id}). Accept never changes the stage status — Approve is the separate
+ * control above (UI-ADR-3). On mount the panel reads the accepted artifact
+ * back (see `getAcceptedArtifact`) so a reload shows saved work (UI-ADR-5).
+ * ------------------------------------------------------------------------ */
+
+interface AcceptContext {
+  novelId: number;
+  /** Artifact kind the stage's Accept persists (`acceptArtifactKindFor`). */
+  kind: string;
+  /** Run the candidate came from — recorded as version provenance. */
+  runId: string | null;
+  /** Lets the panel update its rehydrated snapshot after a save. */
+  onAccepted: (versionNumber: number, content: string) => void;
+}
+
+async function persistAccept(accept: AcceptContext, content: string) {
+  const token = await getAccessToken();
+  return persistAcceptedArtifact(accept.novelId, accept.kind, content, accept.runId, token);
+}
+
+/**
+ * Shared Accept control implementing the persist state machine of
+ * DESIGN_SPEC §3.10/§3.11: idle → `persisting` ("Saving…", candidate kept
+ * visible) → `persisted` ("Saved as {kind} v{n}", Accept disabled, stage
+ * status untouched), and `persist-error` (`role="alert"`, retry keeps the
+ * candidate — REQ-017/NFR-011). Announcements go through an aria-live region
+ * (WCAG 4.1.3); copy always states that accepting never approves the stage.
+ */
+function AcceptBar({
+  accept,
+  label,
+  buildContent,
+  onSaved,
+}: {
+  accept: AcceptContext;
+  label: string;
+  /** Serializes the accepted content (JSON string of the raw candidate). */
+  buildContent: () => string;
+  /** Extra per-view follow-up after a successful save (e.g. seed a draft). */
+  onSaved?: (content: string) => void;
+}) {
+  const [status, setStatus] = useState<"idle" | "persisting" | "persisted" | "error">("idle");
+  const [savedVersion, setSavedVersion] = useState<number | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+
+  async function handleAccept() {
+    setStatus("persisting");
+    setFailure(null);
+    try {
+      const content = buildContent();
+      const saved = await persistAccept(accept, content);
+      setSavedVersion(saved.version.version_number);
+      setStatus("persisted");
+      accept.onAccepted(saved.version.version_number, content);
+      onSaved?.(content);
+    } catch (err) {
+      setStatus("error");
+      setFailure(err instanceof Error ? err.message : "The artifacts API request failed.");
+    }
+  }
+
+  return (
+    <div className="mt-3">
+      <button
+        type="button"
+        onClick={() => void handleAccept()}
+        disabled={status === "persisting" || status === "persisted"}
+        aria-label={`${label} — saves as ${accept.kind}, does not approve the stage`}
+        className="rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
+      >
+        {status === "persisting"
+          ? "Saving…"
+          : status === "persisted"
+            ? `Saved as ${accept.kind} v${savedVersion}`
+            : status === "error"
+              ? `Retry: ${label}`
+              : label}
+      </button>
+      <p aria-live="polite" className="contents">
+        {status === "persisting" && (
+          <span className="mt-1 block text-xs text-gray-500">
+            Saving your accepted candidate to the artifact store…
+          </span>
+        )}
+        {status === "persisted" && savedVersion !== null && (
+          <span className="mt-1 block text-xs text-green-800">
+            Accepted — saved as {accept.kind} v{savedVersion}. The stage status is unchanged; use
+            Approve when the stage itself is ready.
+          </span>
+        )}
+      </p>
+      {status === "error" && (
+        <p role="alert" className="mt-1 rounded bg-red-50 px-3 py-2 text-sm text-red-700">
+          Failed to save: {failure}. Your candidate is still here — you can retry Accept.
+        </p>
+      )}
+    </div>
+  );
+}
+
+/* --------------------------------------------------------------------------
  * Per-agent result renderers, keyed by the served `agent_id`
  * (DESIGN_SPEC §3.10 item 4). The keys select how a completed run's `result`
  * is displayed — they never decide which agent a stage runs.
@@ -166,7 +280,13 @@ function NoteList({ heading, items }: { heading: string; items: string[] }) {
 }
 
 /** brief_coach — clarifying questions, enhanced-brief candidate, changes. */
-function BriefCoachView({ result }: { result: Record<string, unknown> | null }) {
+function BriefCoachView({
+  result,
+  accept,
+}: {
+  result: Record<string, unknown> | null;
+  accept: AcceptContext | null;
+}) {
   const data = useMemo(() => normalizeBriefCoachResult(result), [result]);
   const [discarded, setDiscarded] = useState(false);
   const [briefDraft, setBriefDraft] = useState("");
@@ -223,32 +343,33 @@ function BriefCoachView({ result }: { result: Record<string, unknown> | null }) 
                   </div>
                 ))}
               </dl>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBriefDraft(candidateText);
-                    setNotice(
-                      "Accepted into your brief draft below. Your original brief on the server is unchanged until you save this replacement yourself."
-                    );
-                  }}
-                  aria-label="Accept enhanced brief into your local brief draft"
-                  className="rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-                >
-                  Accept into brief draft
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDiscarded(true);
-                    setNotice("Candidate discarded — nothing was changed in your brief.");
-                  }}
-                  aria-label="Discard enhanced brief candidate"
-                  className="rounded border border-gray-300 bg-white px-3 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-                >
-                  Discard
-                </button>
-              </div>
+              {accept ? (
+                <div className="mt-3 flex flex-wrap items-start gap-3">
+                  <AcceptBar
+                    accept={accept}
+                    label="Accept enhanced brief"
+                    buildContent={() => JSON.stringify(result ?? {})}
+                    onSaved={() => setBriefDraft(candidateText)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDiscarded(true);
+                      setNotice("Candidate discarded — nothing was saved and your brief is unchanged.");
+                    }}
+                    aria-label="Discard enhanced brief candidate"
+                    className="mt-3 rounded border border-gray-300 bg-white px-3 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                  >
+                    Discard
+                  </button>
+                </div>
+              ) : (
+                <p className="mt-2 text-xs text-gray-500">
+                  This is your accepted brief, reloaded from the saved artifact. Asking the Brief
+                  Coach again produces a fresh candidate; your original brief stays unchanged until
+                  you replace it yourself.
+                </p>
+              )}
             </>
           )}
         </div>
@@ -274,8 +395,9 @@ function BriefCoachView({ result }: { result: Record<string, unknown> | null }) 
             className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm leading-relaxed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
           />
           <p className="mt-1 text-xs text-gray-500">
-            Edit freely. Copy it into your brief fields to apply it — nothing is sent to the server
-            automatically.
+            Your accepted brief is saved as a durable artifact version. This box is only a scratch
+            copy for editing — edits here stay in this browser until you copy them into your brief
+            fields yourself; the server copy of your original brief is unchanged.
           </p>
         </div>
       )}
@@ -284,12 +406,18 @@ function BriefCoachView({ result }: { result: Record<string, unknown> | null }) 
 }
 
 /** world_and_cast_builder — provisional canon record proposals. */
-function WorldCastView({ result }: { result: Record<string, unknown> | null }) {
+function WorldCastView({
+  result,
+  accept,
+}: {
+  result: Record<string, unknown> | null;
+  accept: AcceptContext | null;
+}) {
   const data = useMemo(() => normalizeWorldCastProposals("run", result), [result]);
   const [addedIds, setAddedIds] = useState<ReadonlySet<string>>(new Set());
-  const [canonNotes, setCanonNotes] = useState("");
+  const [savingId, setSavingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const fieldId = useId();
+  const [failure, setFailure] = useState<string | null>(null);
 
   if (data.records.length === 0 && data.relationshipChanges.length === 0 && data.warnings.length === 0) {
     return (
@@ -300,22 +428,58 @@ function WorldCastView({ result }: { result: Record<string, unknown> | null }) {
     );
   }
 
-  function addRecord(record: (typeof data.records)[number]) {
-    const lines = [
-      `[${record.recordType ?? "record"}] ${record.name}`,
-      record.content ? record.content : "",
-      record.relationships.length ? `Relationships: ${record.relationships.join("; ")}` : "",
-    ].filter(Boolean);
-    setCanonNotes((prev) => (prev.trim() ? `${prev}\n\n${lines.join("\n")}` : lines.join("\n")));
-    setAddedIds((prev) => new Set(prev).add(record.id));
-    setNotice(`"${record.name}" added to your canon notes below — still provisional, not canon.`);
+  /**
+   * Serialize the accepted records into the single `canon` document container
+   * (ARCHITECTURE §4.5) using the keys `normalizeWorldCastProposals` re-reads,
+   * so the rehydrated panel renders exactly what was saved.
+   */
+  function canonDocument(added: ReadonlySet<string>): string {
+    return JSON.stringify({
+      records: data.records
+        .filter((record) => added.has(record.id))
+        .map((record) => ({
+          name: record.name,
+          type: record.recordType,
+          content: record.content,
+          suggested_status: record.suggestedStatus,
+          confidence: record.confidence,
+          relationships: record.relationships,
+          open_questions: record.openQuestions,
+        })),
+    });
+  }
+
+  async function addRecord(record: (typeof data.records)[number]) {
+    if (!accept) return;
+    const next = new Set(addedIds);
+    next.add(record.id);
+    const content = canonDocument(next);
+    setSavingId(record.id);
+    setFailure(null);
+    try {
+      const saved = await persistAccept(accept, content);
+      setAddedIds(next);
+      setNotice(
+        `"${record.name}" added to canon — saved as ${accept.kind} v${saved.version.version_number}. Still provisional: nothing is approved and the stage status is unchanged.`
+      );
+      accept.onAccepted(saved.version.version_number, content);
+    } catch (err) {
+      setFailure(
+        `Failed to save "${record.name}" to canon: ${
+          err instanceof Error ? err.message : "the artifacts API request failed"
+        }. Nothing was added — try again.`
+      );
+    } finally {
+      setSavingId(null);
+    }
   }
 
   return (
     <div className="mt-4">
       <p className="text-xs text-gray-500">
-        Every proposal is provisional. Nothing becomes canon until you add it to your records
-        yourself — approve records individually when you enter them.
+        Every proposal is provisional. “Add to canon” saves the record into a durable{" "}
+        <span className="font-medium">canon</span> artifact version — still provisional, never
+        approved automatically, and reloaded here on your next visit (REQ-029).
       </p>
 
       {data.warnings.length > 0 && (
@@ -356,15 +520,23 @@ function WorldCastView({ result }: { result: Record<string, unknown> | null }) {
             <NoteList heading="Relationships" items={record.relationships} />
             <NoteList heading="Open questions" items={record.openQuestions} />
             <div className="mt-3">
-              <button
-                type="button"
-                onClick={() => addRecord(record)}
-                disabled={addedIds.has(record.id)}
-                aria-label={`Add proposed record ${record.name} to your canon notes`}
-                className="rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
-              >
-                {addedIds.has(record.id) ? "Added to canon notes" : "Add to my canon notes"}
-              </button>
+              {accept ? (
+                <button
+                  type="button"
+                  onClick={() => void addRecord(record)}
+                  disabled={addedIds.has(record.id) || savingId !== null}
+                  aria-label={`Add proposed record ${record.name} to canon — saves as ${accept.kind}`}
+                  className="rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
+                >
+                  {addedIds.has(record.id)
+                    ? "In canon (saved)"
+                    : savingId === record.id
+                      ? "Saving…"
+                      : "Add to canon"}
+                </button>
+              ) : (
+                <span className="text-xs text-gray-500">Included in your accepted canon</span>
+              )}
             </div>
           </li>
         ))}
@@ -375,30 +547,23 @@ function WorldCastView({ result }: { result: Record<string, unknown> | null }) {
       <p aria-live="polite" className="contents">
         {notice && <span className="mt-2 block rounded bg-green-50 px-3 py-2 text-sm text-green-800">{notice}</span>}
       </p>
-
-      {canonNotes !== "" && (
-        <div className="mt-4">
-          <label htmlFor={fieldId} className="block text-sm font-medium text-gray-700">
-            Your canon notes (this session)
-          </label>
-          <textarea
-            id={fieldId}
-            rows={8}
-            value={canonNotes}
-            onChange={(event) => setCanonNotes(event.target.value)}
-            className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm leading-relaxed focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-          />
-          <p className="mt-1 text-xs text-gray-500">
-            Copy these into your world/cast records when ready — creating canon stays your decision.
-          </p>
-        </div>
+      {failure && (
+        <p role="alert" className="mt-2 rounded bg-red-50 px-3 py-2 text-sm text-red-700">
+          {failure}
+        </p>
       )}
     </div>
   );
 }
 
 /** story_architect — series direction, outline/chapter grid, flags. */
-function StoryArchitectView({ result }: { result: Record<string, unknown> | null }) {
+function StoryArchitectView({
+  result,
+  accept,
+}: {
+  result: Record<string, unknown> | null;
+  accept: AcceptContext | null;
+}) {
   const data = useMemo(() => normalizeArchitectOutline("run", result), [result]);
   const hasBody =
     data.seriesDirection ||
@@ -504,12 +669,30 @@ function StoryArchitectView({ result }: { result: Record<string, unknown> | null
       <NoteList heading="Risks & pacing flags" items={data.risks} />
       <NoteList heading="Assumptions to confirm" items={data.assumptions} />
       <NoteList heading="Open questions" items={data.openQuestions} />
+
+      {accept ? (
+        <AcceptBar
+          accept={accept}
+          label="Accept plan"
+          buildContent={() => JSON.stringify(result ?? {})}
+        />
+      ) : (
+        <p className="mt-3 text-xs text-gray-500">
+          This is your accepted plan, reloaded from the saved artifact version.
+        </p>
+      )}
     </div>
   );
 }
 
 /** publication_readiness_advisor — route checklist, gaps, warnings. */
-function ReadinessView({ result }: { result: Record<string, unknown> | null }) {
+function ReadinessView({
+  result,
+  accept,
+}: {
+  result: Record<string, unknown> | null;
+  accept: AcceptContext | null;
+}) {
   const data = useMemo(() => normalizeReadinessChecklist(result), [result]);
 
   if (data.checklist.length === 0 && data.missingMaterials.length === 0 && data.warnings.length === 0) {
@@ -555,6 +738,19 @@ function ReadinessView({ result }: { result: Record<string, unknown> | null }) {
       </ul>
       <NoteList heading="Missing materials" items={data.missingMaterials} />
       <NoteList heading="Warnings — verify these yourself" items={data.warnings} />
+
+      {accept ? (
+        <AcceptBar
+          accept={accept}
+          label="Accept checklist"
+          buildContent={() => JSON.stringify(result ?? {})}
+        />
+      ) : (
+        <p className="mt-3 text-xs text-gray-500">
+          This is your accepted checklist, reloaded from the saved artifact version.
+        </p>
+      )}
+
       <p className="mt-3 text-xs text-gray-500">
         Checklist completion is not acceptance, publication, legal advice, or a sales guarantee.
       </p>
@@ -585,25 +781,50 @@ function ResultRegion({
   runId,
   mode,
   result,
+  accept,
 }: {
   agentId: string;
   runId: string;
   mode: string | null;
   result: Record<string, unknown> | null;
+  /** Null while rehydrating saved work (nothing left to accept) or when the
+   * served stage has no artifact kind to persist. */
+  accept: AcceptContext | null;
 }) {
   switch (agentId) {
     case "brief_coach":
-      return <BriefCoachView result={result} />;
+      return <BriefCoachView result={result} accept={accept} />;
     case "world_and_cast_builder":
-      return <WorldCastView result={result} />;
+      return <WorldCastView result={result} accept={accept} />;
     case "story_architect":
-      return <StoryArchitectView result={result} />;
+      return <StoryArchitectView result={result} accept={accept} />;
     case "drafting_partner":
+      // Insert already persists to the manuscript (`Chapter` rows) — the
+      // existing DraftingPanel path is preserved (DESIGN_SPEC §3.10/§3.11).
       return <DraftingResults runId={runId} result={result} />;
     case "story_editor":
-      return <StoryEditorResults runId={runId} mode={mode} result={result} />;
+      return (
+        <div className="mt-4">
+          {accept && (
+            <div className="rounded border border-gray-200 bg-gray-50 p-3">
+              <p className="text-xs text-gray-600">
+                Accepting records this findings pass as a durable{" "}
+                <span className="font-medium">{accept.kind}</span> artifact version. It changes no
+                manuscript text — applied line-copy still goes through the Draft stage, and the
+                stage stays unapproved until you Approve it.
+              </p>
+              <AcceptBar
+                accept={accept}
+                label="Accept findings"
+                buildContent={() => JSON.stringify(result ?? {})}
+              />
+            </div>
+          )}
+          <StoryEditorResults runId={runId} mode={mode} result={result} />
+        </div>
+      );
     case "publication_readiness_advisor":
-      return <ReadinessView result={result} />;
+      return <ReadinessView result={result} accept={accept} />;
     default:
       return <GenericResultView result={result} />;
   }
@@ -627,7 +848,8 @@ const ROUTE_OPTIONS = [
   { value: "undecided", label: "Not decided yet" },
 ] as const;
 
-function AuthorRecordForm({ stageName }: { stageName: string }) {
+/** Author-only `final_checks` gate: the record persists as a `final_review` artifact version. */
+function AuthorRecordForm({ stageName, novelId }: { stageName: string; novelId: number }) {
   const fieldId = useId();
   const [route, setRoute] = useState<string>("");
   const [version, setVersion] = useState("");
@@ -636,6 +858,10 @@ function AuthorRecordForm({ stageName }: { stageName: string }) {
   const [attested, setAttested] = useState(false);
   const [record, setRecord] = useState<FinalRecord | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [savedVersion, setSavedVersion] = useState<number | null>(null);
+  const [persistFailure, setPersistFailure] = useState<string | null>(null);
+  const [unreadableNote, setUnreadableNote] = useState<string | null>(null);
 
   const lines = (value: string) =>
     value
@@ -645,15 +871,86 @@ function AuthorRecordForm({ stageName }: { stageName: string }) {
 
   const canRecord = route !== "" && version.trim() !== "" && attested;
 
-  function handleRecord() {
-    setRecord({
-      route: ROUTE_OPTIONS.find((option) => option.value === route)?.label ?? humanizeIdentifier(route),
+  // UI-ADR-5 rehydration: a reload shows the author's saved final review.
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const token = await getAccessToken();
+        const found = await getAcceptedArtifact(novelId, "final_review", token);
+        if (!active || !found) return;
+        setSavedVersion(found.version.version_number);
+        const content = found.content;
+        if (content) {
+          const text = (value: unknown) => (typeof value === "string" ? value : "");
+          const list = (value: unknown) =>
+            Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+          const routeValue = text(content.route);
+          setRecord({
+            route:
+              text(content.route_label) ||
+              (routeValue ? humanizeIdentifier(routeValue) : "Recorded route"),
+            version: text(content.version) || "Unspecified manuscript version",
+            completed: list(content.completed),
+            unresolved: list(content.unresolved),
+            recordedAt: text(content.recorded_at) || "an earlier session",
+          });
+        } else {
+          setUnreadableNote(
+            `A final review record exists (final_review v${found.version.version_number}), but this backend build does not return saved version content — re-record to update it.`
+          );
+        }
+      } catch {
+        // Best-effort read; saving surfaces any API problem explicitly.
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [novelId]);
+
+  async function handleRecord() {
+    const payload = {
+      route,
+      route_label: ROUTE_OPTIONS.find((option) => option.value === route)?.label ?? humanizeIdentifier(route),
       version: version.trim(),
       completed: lines(completed),
       unresolved: lines(unresolved),
-      recordedAt: new Date().toLocaleString(),
-    });
-    setNotice("Final review recorded. Stage approval is still a separate action — use Approve when ready.");
+      recorded_at: new Date().toLocaleString(),
+    };
+    setSaving(true);
+    setPersistFailure(null);
+    setNotice(null);
+    try {
+      // Author-authored provenance: origin "writer", no run behind it.
+      const token = await getAccessToken();
+      const saved = await persistAcceptedArtifact(
+        novelId,
+        "final_review",
+        JSON.stringify(payload),
+        null,
+        token,
+        "writer"
+      );
+      setRecord({
+        route: payload.route_label,
+        version: payload.version,
+        completed: payload.completed,
+        unresolved: payload.unresolved,
+        recordedAt: payload.recorded_at,
+      });
+      setSavedVersion(saved.version.version_number);
+      setUnreadableNote(null);
+      setNotice(
+        `Final review recorded as final_review v${saved.version.version_number} — durable and provisional. Approving ${stageName} is still a separate action.`
+      );
+    } catch (err) {
+      setPersistFailure(
+        err instanceof Error ? err.message : "Failed to save the final review record."
+      );
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -667,6 +964,7 @@ function AuthorRecordForm({ stageName }: { stageName: string }) {
         <div className="mt-3 rounded border border-gray-200 bg-gray-50 p-3 text-sm">
           <p className="text-xs font-medium uppercase tracking-wide text-gray-500">
             Final review record — {record.recordedAt}
+            {savedVersion !== null && ` · saved as final_review v${savedVersion}`}
           </p>
           <dl className="mt-2 space-y-1">
             <div>
@@ -783,13 +1081,17 @@ function AuthorRecordForm({ stageName }: { stageName: string }) {
           </div>
           <button
             type="button"
-            onClick={handleRecord}
-            disabled={!canRecord}
+            onClick={() => void handleRecord()}
+            disabled={!canRecord || saving}
             className="rounded bg-indigo-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
           >
-            Record final review
+            {saving
+              ? "Saving…"
+              : savedVersion !== null
+                ? "Update final review record"
+                : "Record final review"}
           </button>
-          {!canRecord && (
+          {!canRecord && !saving && (
             <p className="text-xs text-gray-500">
               Choose a route, name the manuscript version, and confirm approval to record.
             </p>
@@ -798,12 +1100,28 @@ function AuthorRecordForm({ stageName }: { stageName: string }) {
       )}
 
       <p aria-live="polite" className="contents">
+        {saving && (
+          <span className="mt-2 block text-xs text-gray-500">
+            Saving your final review to the artifact store…
+          </span>
+        )}
         {notice && <span className="mt-2 block rounded bg-green-50 px-3 py-2 text-sm text-green-800">{notice}</span>}
       </p>
+      {persistFailure && (
+        <p role="alert" className="mt-2 rounded bg-red-50 px-3 py-2 text-sm text-red-700">
+          Failed to save your final review: {persistFailure}. The form still holds everything —
+          press “{savedVersion !== null ? "Update final review record" : "Record final review"}” to
+          retry.
+        </p>
+      )}
+      {unreadableNote && !record && (
+        <p className="mt-2 rounded bg-amber-50 px-3 py-2 text-xs text-amber-900">{unreadableNote}</p>
+      )}
       <p className="mt-2 text-xs text-gray-500">
-        The record is kept in this browser session — a server-side record endpoint is not part of
-        the current API, so it is not persisted to your novel yet. A later change to approved
-        material should be reflected by re-recording this review.
+        The record is saved to your novel as a durable <span className="font-medium">final_review</span>{" "}
+        artifact version (provisional until you approve this stage) and reappears after a reload.
+        Recording again saves a newer version — a later change to approved upstream material should
+        be reflected by re-recording this review.
       </p>
     </div>
   );
@@ -842,6 +1160,12 @@ export default function StageAgentPanel({
   const isLocked = stage.status === "locked";
   const canApprove = APPROVABLE_STATUSES.includes(stage.status);
 
+  // Accept→persist contract for this stage (DESIGN_SPEC §3.11). The draft
+  // stage's "manuscript" kind is persisted through chapter inserts
+  // (DraftingResults), not artifact versions, so it opts out of this flow.
+  const acceptKind = useMemo(() => acceptArtifactKindFor(stage), [stage]);
+  const artifactKind = acceptKind && acceptKind !== "manuscript" ? acceptKind : null;
+
   const [mode, setMode] = useState<string | null>(stage.default_mode ?? modes[0] ?? null);
   const [instruction, setInstruction] = useState("");
   const [selectedText, setSelectedText] = useState("");
@@ -856,6 +1180,13 @@ export default function StageAgentPanel({
   const [approving, setApproving] = useState(false);
   const [stillWorking, setStillWorking] = useState(false);
   const startedAtRef = useRef<number | null>(null);
+  // Rehydrated accepted artifact for this stage's kind (UI-ADR-5): updated on
+  // mount and after each successful Accept.
+  const [acceptedSnapshot, setAcceptedSnapshot] = useState<{
+    kind: string;
+    versionNumber: number;
+    content: Record<string, unknown> | null;
+  } | null>(null);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current) {
@@ -865,6 +1196,52 @@ export default function StageAgentPanel({
   }, []);
 
   useEffect(() => stopPolling, [stopPolling]);
+
+  // Rehydrate the author's accepted work on mount so a reload shows the saved
+  // brief/canon/plan/review/checklist instead of an empty panel (§3.11).
+  useEffect(() => {
+    if (isLocked || !artifactKind || typeof agentId !== "string") return;
+    let active = true;
+    (async () => {
+      try {
+        const token = await getAccessToken();
+        const found = await getAcceptedArtifact(novelId, artifactKind, token);
+        if (active && found) {
+          setAcceptedSnapshot({
+            kind: artifactKind,
+            versionNumber: found.version.version_number,
+            content: found.content,
+          });
+        }
+      } catch {
+        // Best-effort read: a failed rehydration must not block asking the agent.
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [novelId, artifactKind, agentId, isLocked]);
+
+  const acceptContext: AcceptContext | null =
+    artifactKind && typeof agentId === "string"
+      ? {
+          novelId,
+          kind: artifactKind,
+          runId,
+          onAccepted: (versionNumber, content) => {
+            let parsed: Record<string, unknown> | null = null;
+            try {
+              const value = JSON.parse(content);
+              if (value && typeof value === "object" && !Array.isArray(value)) {
+                parsed = value as Record<string, unknown>;
+              }
+            } catch {
+              parsed = null;
+            }
+            setAcceptedSnapshot({ kind: artifactKind, versionNumber, content: parsed });
+          },
+        }
+      : null;
 
   const busy = submitting || runStatus === "queued" || runStatus === "running";
   const displayName = typeof agentId === "string" ? agentDisplayName(agentId) : null;
@@ -1051,9 +1428,10 @@ export default function StageAgentPanel({
         </p>
       )}
 
-      {/* 3a. Author-only stage (`agent_id` served as null): record form. */}
+      {/* 3a. Author-only stage (`agent_id` served as null): record form,
+          persisted as a `final_review` artifact version (REQ-020/REQ-033). */}
       {!isLocked && agentId === null && (
-        <AuthorRecordForm stageName={name} />
+        <AuthorRecordForm stageName={name} novelId={novelId} />
       )}
 
       {/* 3b. Mapped agent controls for every other unlocked stage. */}
@@ -1061,7 +1439,8 @@ export default function StageAgentPanel({
         <div className="mt-3 space-y-3">
           <p className="text-sm text-gray-500">
             Ask {displayName} for a candidate or findings. Nothing changes in your story until you
-            accept it yourself — and accepting never approves the stage.
+            accept it yourself — accepting saves it to your novel as a durable, provisional artifact
+            version (it reloads with your accepted work), and it never approves the stage.
           </p>
 
           {/* Mode selector only where the served stage offers modes (REQ-035). */}
@@ -1163,13 +1542,51 @@ export default function StageAgentPanel({
             </p>
           )}
 
-          {/* 4. Result region. */}
-          {!busy && runStatus === null && !actionError && (
-            <p className="text-sm text-gray-500">No run yet. Ask {displayName} to get started.</p>
-          )}
+          {/* 4. Result region: the run's candidate (with Accept persisting to
+              the artifacts API), or — when there is no live run — the stage's
+              accepted artifact rehydrated from the server (UI-ADR-4/5). */}
           {!busy && runStatus === "succeeded" && runId !== null && (
-            <ResultRegion agentId={agentId} runId={runId} mode={runMode} result={runResult} />
+            <ResultRegion
+              agentId={agentId}
+              runId={runId}
+              mode={runMode}
+              result={runResult}
+              accept={acceptContext}
+            />
           )}
+          {!busy &&
+            runStatus !== "succeeded" &&
+            artifactKind !== null &&
+            acceptedSnapshot !== null &&
+            acceptedSnapshot.kind === artifactKind && (
+              <div className="mt-4 rounded border border-green-200 bg-green-50/60 p-3">
+                <p aria-live="polite" className="text-sm text-green-900">
+                  Accepted — saved as {acceptedSnapshot.kind} v{acceptedSnapshot.versionNumber}.
+                  Showing your accepted work from the server. A new request produces a fresh
+                  candidate, and Approve remains a separate action.
+                </p>
+                {acceptedSnapshot.content ? (
+                  <ResultRegion
+                    agentId={agentId}
+                    runId="accepted"
+                    mode={null}
+                    result={acceptedSnapshot.content}
+                    accept={null}
+                  />
+                ) : (
+                  <p className="mt-1 text-xs text-green-900/80">
+                    The accepted version is durable on the server, but this backend build does not
+                    return version content yet, so it cannot be re-displayed here.
+                  </p>
+                )}
+              </div>
+            )}
+          {!busy &&
+            runStatus === null &&
+            !actionError &&
+            !(artifactKind !== null && acceptedSnapshot?.kind === artifactKind) && (
+              <p className="text-sm text-gray-500">No run yet. Ask {displayName} to get started.</p>
+            )}
         </div>
       )}
 

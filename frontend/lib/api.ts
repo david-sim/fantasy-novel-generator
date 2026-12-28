@@ -957,6 +957,224 @@ export function approveStage(
   );
 }
 
+/* --------------------------------------------------------------------------
+ * Artifacts API — accept → persist → retrieve (ADR-012, DESIGN_SPEC §3.11,
+ * ARCHITECTURE §4.5). "Accept" in the Story Studio panel writes the accepted
+ * candidate as an ArtifactVersion of the stage's fixed kind, so the work is
+ * durable, survives reloads, and feeds forward to the next stage instead of
+ * living in component state. Accept never changes stage status; versions are
+ * written `provisional` (approved only when the stage is approved).
+ * ------------------------------------------------------------------------ */
+
+/** Artifact kinds the accept flow persists (mirrors models.py `ARTIFACT_KINDS`). */
+export type ArtifactKind =
+  | "brief"
+  | "canon"
+  | "plan"
+  | "manuscript"
+  | "review"
+  | "checklist"
+  | "final_review";
+
+/** One `Artifact` row as served by the artifacts API. */
+export interface Artifact {
+  id: number;
+  kind: string;
+  current_version_number: number;
+}
+
+/** Body accepted by `POST /api/artifacts/{artifact_id}/versions`. */
+export interface ArtifactVersionCreateInput {
+  /** Serialized accepted content — a JSON string for agent candidates. */
+  content: string;
+  /** `agent` for accepted agent output, `writer` for author-authored records. */
+  origin?: "agent" | "writer";
+  /** Accept always writes `provisional`; approval is a separate action. */
+  approval_status?: "provisional" | "approved";
+  /** Provenance, e.g. `{ run_id }`. Older servers ignore the extra field. */
+  source_context?: Record<string, unknown> | null;
+}
+
+/** 201 response of `POST /api/artifacts/{artifact_id}/versions`. */
+export interface ArtifactVersionCreated {
+  id: number;
+  version_number: number;
+}
+
+/**
+ * One entry of `GET /api/artifacts/{artifact_id}/versions`. `content` and
+ * `source_context` are additive fields from the accept→persist backend change
+ * (ARCHITECTURE §4.5); servers that predate it return metadata only, so every
+ * consumer must treat `content` as optional.
+ */
+export interface ArtifactVersionInfo {
+  version_number: number;
+  origin?: string | null;
+  approval_status?: string | null;
+  content?: string | null;
+  source_context?: Record<string, unknown> | null;
+}
+
+/**
+ * Stage (`stage_type`) → artifact kind persisted by Accept. Single fact table,
+ * mirrored from ARCHITECTURE §4.5 / DESIGN_SPEC §3.11. This binds a stage to a
+ * *kind* — never to an agent; the stage→agent binding stays served data.
+ */
+export const STAGE_ARTIFACT_KINDS: Record<string, ArtifactKind> = {
+  creative_brief: "brief",
+  world_and_cast: "canon",
+  story_design: "plan",
+  draft: "manuscript",
+  structural_review: "review",
+  editorial_passes: "review",
+  publication_preparation: "checklist",
+  final_checks: "final_review",
+};
+
+/**
+ * Agent → kind fallback for served stage types the table does not know yet,
+ * so a future stage mapped to a known agent still persists correctly.
+ */
+export const AGENT_ARTIFACT_KINDS: Record<string, ArtifactKind> = {
+  brief_coach: "brief",
+  world_and_cast_builder: "canon",
+  story_architect: "plan",
+  drafting_partner: "manuscript",
+  story_editor: "review",
+  publication_readiness_advisor: "checklist",
+};
+
+/** Artifact kind Accept persists for a served stage (null = nothing to accept). */
+export function acceptArtifactKindFor(stage: {
+  stage_type: string;
+  agent_id?: string | null;
+}): ArtifactKind | null {
+  const fromStage = STAGE_ARTIFACT_KINDS[stage.stage_type];
+  if (fromStage) return fromStage;
+  return typeof stage.agent_id === "string" ? AGENT_ARTIFACT_KINDS[stage.agent_id] ?? null : null;
+}
+
+/** `POST /api/novels/{novel_id}/artifacts` — create the artifact container. */
+export function createArtifact(
+  novelId: number,
+  kind: ArtifactKind | string,
+  accessToken: string
+): Promise<Artifact> {
+  return apiPost<Artifact>(`/api/novels/${novelId}/artifacts`, { kind }, accessToken);
+}
+
+/** `GET /api/novels/{novel_id}/artifacts` — used for find-or-create by kind. */
+export function listArtifacts(novelId: number, accessToken: string): Promise<Artifact[]> {
+  return apiFetch<Artifact[]>(`/api/novels/${novelId}/artifacts`, accessToken);
+}
+
+/** `POST /api/artifacts/{artifact_id}/versions` — snapshot accepted content. */
+export function createArtifactVersion(
+  artifactId: number,
+  body: ArtifactVersionCreateInput,
+  accessToken: string
+): Promise<ArtifactVersionCreated> {
+  return apiPost<ArtifactVersionCreated>(
+    `/api/artifacts/${artifactId}/versions`,
+    body,
+    accessToken
+  );
+}
+
+/** `GET /api/artifacts/{artifact_id}/versions` — version metadata (+ content on current servers). */
+export function getArtifactVersions(
+  artifactId: number,
+  accessToken: string
+): Promise<ArtifactVersionInfo[]> {
+  return apiFetch<ArtifactVersionInfo[]>(
+    `/api/artifacts/${artifactId}/versions`,
+    accessToken
+  );
+}
+
+/** Result of one accept write. */
+export interface AcceptedArtifactWrite {
+  artifact: Artifact;
+  version: ArtifactVersionCreated;
+}
+
+/**
+ * Accept (UI-ADR-4, REQ-033): find-or-create the novel's artifact for `kind`
+ * (the create endpoint is not an upsert), then write the serialized candidate
+ * as a new version with `origin` provenance, `provisional` approval status and
+ * `{ run_id }` source context. Changes no stage status.
+ */
+export async function persistAcceptedArtifact(
+  novelId: number,
+  kind: ArtifactKind | string,
+  content: string,
+  runId: string | null,
+  accessToken: string,
+  origin: "agent" | "writer" = "agent"
+): Promise<AcceptedArtifactWrite> {
+  const artifacts = await listArtifacts(novelId, accessToken);
+  const existing = artifacts.find((item) => item.kind === kind);
+  const artifact = existing ?? (await createArtifact(novelId, kind, accessToken));
+  const version = await createArtifactVersion(
+    artifact.id,
+    {
+      content,
+      origin,
+      approval_status: "provisional",
+      source_context: runId ? { run_id: runId } : {},
+    },
+    accessToken
+  );
+  return { artifact, version };
+}
+
+/** Accepted artifact read back for panel rehydration (UI-ADR-5). */
+export interface RehydratedArtifact {
+  artifact: Artifact;
+  version: ArtifactVersionInfo;
+  /** Parsed JSON object of the version content; null when the server does not
+   * return readable content (pre-accept-persist build) or it isn't JSON. */
+  content: Record<string, unknown> | null;
+}
+
+/**
+ * Rehydrate the author's accepted work for a kind (UI-ADR-5): locate the
+ * novel's artifact of `kind`, then take the newest version that carries
+ * `content` so a reload renders the accepted brief/canon/plan instead of an
+ * empty panel. Returns null when nothing has been accepted yet.
+ */
+export async function getAcceptedArtifact(
+  novelId: number,
+  kind: ArtifactKind | string,
+  accessToken: string
+): Promise<RehydratedArtifact | null> {
+  const artifacts = await listArtifacts(novelId, accessToken);
+  const artifact = artifacts.find((item) => item.kind === kind);
+  if (!artifact || !(artifact.current_version_number > 0)) return null;
+  const versions = await getArtifactVersions(artifact.id, accessToken);
+  if (versions.length === 0) return null;
+  const readable = versions.filter(
+    (version) => typeof version.content === "string" && version.content.trim() !== ""
+  );
+  const pool = readable.length > 0 ? readable : versions;
+  const latest = pool.reduce(
+    (best, version) => (version.version_number >= best.version_number ? version : best),
+    pool[0]
+  );
+  let parsed: Record<string, unknown> | null = null;
+  if (typeof latest.content === "string" && latest.content.trim()) {
+    try {
+      const value = JSON.parse(latest.content);
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        parsed = value as Record<string, unknown>;
+      }
+    } catch {
+      // Not JSON — the caller shows a saved-but-unreadable note instead.
+    }
+  }
+  return { artifact, version: latest, content: parsed };
+}
+
 export type ExportFormat = "markdown" | "pdf" | "docx";
 
 /**

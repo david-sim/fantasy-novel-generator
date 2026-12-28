@@ -1,12 +1,14 @@
 # Fantasy Novel Writing Studio — Design Specification
 
 **Status:** Draft for architecture
-**Version:** 0.2
+**Version:** 0.3
 **Date:** 2026-12-28
 **Product name:** Fantasy Novel Writing Studio (working title)
 **Related requirements:** [`REQUIREMENTS.md`](REQUIREMENTS.md), [`ARCHITECTURE.md`](ARCHITECTURE.md), [`../backend/app/agents/prompts.json`](../backend/app/agents/prompts.json)
 **Readiness:** **CONDITIONAL** — the product flow and conceptual design are suitable for architecture planning. Provider/retention, subscription economics, market, and operational targets remain architecture and launch decisions.
 
+> **Change (v0.3):** added §3.11 (Accept → persist → retrieve: the accept action calls the artifacts API instead of local state; artifact-kind contract; persist/error states), UI-ADR-4/5, a strict-mode note in §4.4 (ADR-011), and the accept→persist checklist items in §12.1.
+>
 > **Change (v0.2):** added §3.10 (Story Studio stage panel: stage-driven agent panel, per-agent candidate/findings rendering, locked-stage explanation, generalization of `DraftingPanel`/`ReviewPanel`), §4.5 (stage→agent mapping and stage state machine for REQ-029–REQ-036), UI-ADRs in §10, and a Story Studio UI verification checklist in §12.1.
 
 ## 1. Product vision and design principles
@@ -134,24 +136,50 @@ The Story Studio's main canvas is stage-driven: selecting a stage in the rail re
    - **Mode selector** — only when `modes` is non-empty (`draft`, `structural_review`, `editorial_passes`), preselected to `default_mode`. For `editorial_passes` the order is `line_copy`, then `continuity`; for `structural_review` it is `continuity`, `developmental`; for `draft` it is `brainstorm`, `continue`, `draft`, `rewrite` (REQ-035).
    - **Instruction** textarea, and a **Selected text** textarea where the agent accepts a passage (Drafting Partner, Story Editor). Start/Ask is disabled until an instruction is present.
    - **Approve** — a secondary, visually distinct control available from the rail and the panel whenever the stage status is `in_progress` or `needs_review`. Accepting a candidate never approves the stage (REQ-008, REQ-033). For a `locked` stage no Approve is offered.
-4. **Result region** — renders the run's candidate/findings according to the agent's output shape (§4.4). Each agent has a dedicated renderer keyed by `agent_id`:
-   - `brief_coach` — clarifying questions, an enhanced-brief candidate with a field-level change summary, and assumptions. Offer Accept / Discard for the enhanced brief; the author's original remains unchanged until explicitly replaced (REQ-005).
-   - `world_and_cast_builder` — proposed records (type, name, content, suggested status, confidence, open questions), proposed relationship changes, and warnings. Each proposal is provisional and must be approved to become canon (REQ-029).
-   - `story_architect` — series direction, book question/ending, outline and chapter grid (per-chapter POV/tense/word target), optional scene cards, risks, assumptions, open questions.
-   - `drafting_partner` — candidate prose options (word count, POV/tense/length check, notes, flags) with Insert / Discard per candidate. This is the existing `DraftingPanel` behavior, preserved.
-   - `story_editor` — issue cards (continuity/developmental/line-copy/prose-consistency) with severity/priority, evidence, affected artifacts, and suggested change, plus queries/strengths/unverifiable. This is the existing `ReviewPanel` behavior, preserved; the offered modes and default follow the stage (`structural_review` vs `editorial_passes`).
-   - `publication_readiness_advisor` — route-specific checklist with item status, missing materials, and warnings; no publication/legal claims.
+4. **Result region** — renders the run's candidate/findings according to the agent's output shape (§4.4). Every "Accept" now **persists to the artifacts API**, never to local component state (§3.11, UI-ADR-4). Each agent has a dedicated renderer keyed by `agent_id`:
+   - `brief_coach` — clarifying questions, an enhanced-brief candidate with a field-level change summary, and assumptions. Offer **Accept** (persists the enhanced brief to artifact kind `brief`) / Discard; the author's original remains unchanged until explicitly replaced (REQ-005). Accepting does not approve the stage (REQ-033).
+   - `world_and_cast_builder` — proposed records (type, name, content, suggested status, confidence, open questions), proposed relationship changes, and warnings. Each proposal is provisional; **Add to canon** persists the accepted records to artifact kind `canon` — still provisional, not yet `approved` (REQ-029).
+   - `story_architect` — series direction, book question/ending, outline and chapter grid (per-chapter POV/tense/word target), optional scene cards, risks, assumptions, open questions. **Accept** persists to artifact kind `plan`.
+   - `drafting_partner` — candidate prose options (word count, POV/tense/length check, notes, flags) with Insert / Discard per candidate. Insert persists to the manuscript (`Chapter` rows). This is the existing `DraftingPanel` behavior, preserved.
+   - `story_editor` — issue cards (continuity/developmental/line-copy/prose-consistency) with severity/priority, evidence, affected artifacts, and suggested change, plus queries/strengths/unverifiable. **Accept findings** persists to artifact kind `review`; applied line-copy revisions insert into the manuscript. This is the existing `ReviewPanel` behavior, preserved; the offered modes and default follow the stage (`structural_review` vs `editorial_passes`).
+   - `publication_readiness_advisor` — route-specific checklist with item status, missing materials, and warnings; no publication/legal claims. **Accept** persists to artifact kind `checklist`.
 5. **Run status strip** — queued / running / succeeded / failed with a live region; a busy state disables the controls and shows a spinner/progress note. A long review run shows the "still reading" message already used by `ReviewPanel`.
 
 **How the four currently-unwired agents surface.** `brief_coach`, `world_and_cast_builder`, `story_architect`, and `publication_readiness_advisor` become first-class panels at their mapped stages (§4.5) with the renderers above, so each of the six agents has a reachable UI path (REQ-036). The `draft` and review stages keep the existing `DraftingPanel` and `ReviewPanel` behavior, generalized into the single `StageAgentPanel` (below).
 
 **Generalizing DraftingPanel / ReviewPanel.** Extract the shared shell (instruction, mode, selected text, submit + poll, status strip, empty/error states) into `StageAgentPanel`, and keep the existing rendering as per-agent "result renderers": the drafting candidate renderer (`normalizeDraftingOptions`) and the story-editor findings renderer (`normalizeStoryEditorFindings`) become modules consumed by the generic panel. This removes the hardcoded `AGENT_ID = "drafting_partner"` / `"story_editor"` constants and the hardcoded mode lists, which instead come from the served mapping (Architecture §4.2).
 
-**States (all controls).** `default`, `hover`, `focus` (visible 2px outline via `focus-visible`), `active`, `disabled` (opacity + `disabled`/`aria-disabled`, never actionable), `loading` (skeleton/spinner + "Reading…"/"Drafting…" text), `empty` (no run yet — a short hint like "Ask {agent} to get started"), `error` (`role="alert"` with the safe error message), and `partial` (candidate/findings present with dismissed items; a "Restore dismissed" affordance like `ReviewPanel`).
+**States (all controls).** `default`, `hover`, `focus` (visible 2px outline via `focus-visible`), `active`, `disabled` (opacity + `disabled`/`aria-disabled`, never actionable), `loading` (skeleton/spinner + "Reading…"/"Drafting…" text), `empty` (no run yet — a short hint like "Ask {agent} to get started"), `error` (`role="alert"` with the safe error message), `partial` (candidate/findings present with dismissed items; a "Restore dismissed" affordance like `ReviewPanel`), plus the Accept-specific states: `persisting` (Accept button disabled with "Saving…" and the candidate still shown), `persisted` (a success notice naming the saved artifact kind, and the candidate marked "Accepted — saved as {kind} v{n}"; Accept becomes "Edit accepted" or is replaced by the source-region controls), and `persist-error` (`role="alert"`; the candidate remains available to retry Accept — REQ-017/NFR-011).
 
 **Accessibility.** Conform to WCAG 2.2 AA (NFR-009): status changes announced via `aria-live="polite"`; errors via `role="alert"`; the rail marker is a numbered/check step with a text badge (state never conveyed by color alone); keyboard-only operation through the whole Start/Ask → review → Approve flow; focus returns to the trigger after approve/run submission; respect `prefers-reduced-motion` by disabling spinner animation; all controls have accessible names (e.g. "Approve {stage}", "Ask {agent} {mode}").
 
 **Candidate-only semantics.** Every agent run returns a candidate (or findings) and mutates nothing (REQ-033). "Accept/Insert" is a separate decision from "Approve stage"; accepting a candidate never changes the stage status. The panel always labels candidates as unapplied until an explicit author action.
+
+### 3.11 Accept → persist → retrieve (connected flow)
+
+The reproduction defect is that "Accept" was UI-local (`BriefCoachView` wrote a local `briefDraft`, `WorldCastView` appended to local `canonNotes`; `StoryArchitectView` and `ReadinessView` had **no** accept at all), so an accepted brief/canon/plan was never durable and the next stage's agent had nothing to retrieve. This section makes acceptance durable and retrievable (Architecture §4.5, ADR-012).
+
+**Accept semantics (REQ-033).** Choosing Accept:
+
+1. **Persist** — find-or-create the artifact for `(novel_id, kind)` via `POST /api/novels/{id}/artifacts {kind}`, then create a version via `POST /api/artifacts/{id}/versions {content, origin: "agent", approval_status: "provisional", source_context: {run_id}}`. The accepted content is the raw structured candidate (or its normalized author-edited text) serialized as a JSON string; the tolerant normalizers re-read it on reload.
+2. **Never approve** — Accept changes no stage status and sets the version's `approval_status` to `provisional` (accepted working material, not yet stage-approved). Approving the stage is a later, separate action.
+3. **Feed forward** — after the author Approves the stage, the backend records the accepted working version as that stage's `approved_version_id`. The next stage's agent resolves `get_approved_artifact(novel_id, kind)` and receives it as its `approved_brief` / `approved_canon` / `approved_plan` input (data, not instructions).
+
+The artifact `kind` per stage is the single fact table (mirror of Architecture §4.5):
+
+| Stage | Accept persists → `kind` | Retrieved by |
+|---|---|---|
+| `creative_brief` | `brief` | `world_and_cast_builder`, `story_architect`, `drafting_partner`, `story_editor` |
+| `world_and_cast` | `canon` (new) | `story_architect`, `drafting_partner`, `story_editor` |
+| `story_design` | `plan` (new) | `drafting_partner`, `story_editor` |
+| `draft` | manuscript (`Chapter`) | `story_editor` (manuscript version) |
+| `structural_review` / `editorial_passes` | `review` (+ applied edits → manuscript) | — (record) |
+| `publication_preparation` | `checklist` | `final_checks` (author review) |
+| `final_checks` | `final_review` (new) | — (terminal) |
+
+**Frontend wiring (design-only).** `lib/api.ts` adds `createArtifact`, `listArtifacts`, `createArtifactVersion`, and `getArtifactVersions`; the panel's Accept handler calls these with the owning token, then shows the `persisted` state. The panel retrieves the current accepted artifact on load (via the versions list, which now carries `content`) so a reload re-renders the author's accepted brief/canon/plan instead of an empty panel. `DraftingPanel` Insert and `ReviewPanel` revision-apply keep their existing manuscript paths, routed through the same artifacts/manuscript persistence.
+
+**Rejected UI alternatives:** keeping Accept local to component state (loses durability — the reported defect), persisting only on Approve (removes the author's edit window between accept and approve, REQ-008), and a separate "Save" that the author must find (extra friction; Accept should be the save).
 
 ## 4. Workflow and agent design
 
@@ -206,6 +234,8 @@ Each run provides:
 - Safe, user-understandable error information.
 
 Do not expose or persist hidden model reasoning. Store concise activity summaries only. Provider outputs are untrusted input: validate structured output, escape rendered text, and do not execute arbitrary model-generated commands.
+
+**Structured-output mode (ADR-011).** The `output_schema` in `prompts.json` is consumed through relaxed, function-calling structured output (non-strict), not the provider's strict `response_format` JSON-schema mode. Strict mode's "every property required / every object `additionalProperties:false`" rules over-constrain creative sub-fields that are optional by design and caused recurring 400s. The frontend normalizers (`normalizeBriefCoachResult`, `normalizeWorldCastProposals`, `normalizeArchitectOutline`, `normalizeDraftingOptions`, `normalizeStoryEditorFindings`, `normalizeReadinessChecklist`) are therefore the authoritative compatibility layer: they accept `string[] | object[]` and scalar fallbacks and skip malformed items, so rigid per-item sub-schemas are deliberately not required. A standing schema lint (Architecture §9) keeps the emitted schema hygienic (typed nodes, typed array `items`, `additionalProperties:false` on objects) so a future re-enable of strict mode fails CI rather than shipping 400s.
 
 ### 4.5 Stage → agent mapping and stage state machine (REQ-029–REQ-036)
 
@@ -404,6 +434,8 @@ Plan prices, credit amounts, rollover, trial, tax, currency, cancellation, and g
 | UI-ADR-1 | The stage panel binds agents from the served stages mapping (`GET /novels/{id}/stages`), not a hardcoded frontend table. | One source of truth; the REQ-029 coverage test asserts a single table; adding/reordering agents is a backend change only. |
 | UI-ADR-2 | `DraftingPanel` and `ReviewPanel` are generalized into a single `StageAgentPanel` with per-agent result renderers. | Removes hardcoded `agent_id`/mode constants; the four unwired agents reuse the same shell instead of four bespoke panels. |
 | UI-ADR-3 | "Accept/Insert candidate" and "Approve stage" are separate, visually distinct controls. | Prevents accidental stage approval and preserves candidate-only semantics (REQ-008, REQ-033). |
+| UI-ADR-4 | "Accept" persists to the artifacts API (`createArtifact` + `createArtifactVersion` of the stage's `kind`), never to local component state. | Makes the flow durable and retrievable, fixing the disconnected accept→persist defect (REQ-029/033/036, Architecture ADR-012). Rejected: local-state Accept (lossy), persist-on-approve only (removes the edit window). |
+| UI-ADR-5 | The panel rehydrates the current accepted artifact for the stage on load via the versions list (which now carries `content`), so a reload shows the author's accepted work instead of an empty panel; the next stage reads it via `get_approved_artifact`. | One source of truth for accepted content; no bespoke client cache; matches Architecture §4.5 retrieval. |
 
 ## 11. Delivery sequencing
 
@@ -426,7 +458,7 @@ Plan prices, credit amounts, rollover, trial, tax, currency, cancellation, and g
 | REQ-018–REQ-019 | §§3.8–3.9 |
 | REQ-021–REQ-022, NFR-007 | §§6, 9 |
 | REQ-023–REQ-024, NFR-003–NFR-004 | §§6, 8 |
-| REQ-029–REQ-036 (Story Studio stage→agent wiring) | §§2.2, 3.10, 4.5 |
+| REQ-029–REQ-036 (Story Studio stage→agent wiring) | §§2.2, 3.10, 3.11, 4.5 |
 | NFR-009–NFR-010, NFR-012–NFR-013 | Requirements §6; targets require approval |
 
 Implementation tasks, source files, test case IDs, and QA evidence are intentionally not assigned yet; those belong to the approved architecture and delivery plan.
@@ -441,6 +473,10 @@ Implementation tasks, source files, test case IDs, and QA evidence are intention
 - [ ] Selecting a `locked` stage shows the named-prerequisite explanation and no run/approve control (REQ-034).
 - [ ] All six agents are exercised end-to-end across stages 1–7; a source/grep check finds no `agent_id` literal in the UI beyond the served mapping (REQ-036).
 - [ ] Keyboard-only and screen-reader pass through Start/Ask → review → Approve; status/error announcements are live; contrast and reduced-motion rules hold (NFR-009).
+- [ ] Accept persists (REQ-033): for `brief`, `canon`, and `plan` (and one `review` + one `checklist`), pressing Accept creates an `ArtifactVersion` of the correct `kind` and changes no stage status; the panel shows a `persisted` confirmation and never a silent local-only save.
+- [ ] Reload rehydrates accepted content (UI-ADR-5): after Accept, a reload renders the accepted brief/canon/plan; the panel surfaces `checklist` and `review` versions too.
+- [ ] Retrieve feeds forward (REQ-013/029): after Accept+Approve, the next stage's agent input contains the approved artifact (`brief`→`world_and_cast_builder`, `brief`+`canon`→`story_architect`, `brief`+`plan`+`canon`→`drafting_partner`), owner-scoped.
+- [ ] Strict-mode/schema lint (ADR-011): no "must have a 'type' key" or "additionalProperties is required to be supplied and to be false" 400s on any of the six agents (Architecture §9).
 
 ## 13. References
 

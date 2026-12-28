@@ -224,3 +224,67 @@ Legend: ✅ verified by passing automated evidence · 🟡 verified to the level
 - Test-count baseline changed vs §2: backend 84 → **105** (+21 wiring tests), frontend 12 → **29** (+17 static/binding tests). `MODULE_TYPELESS_PACKAGE_JSON` warnings persist (perf-only, pre-existing).
 
 **T-041 acceptance criteria:** (1) backend 105 + frontend tsc/lint/test/build green — ✅ #1–#6; (2) state machine + mapping + 409 guard + reachability verified — ✅ #2/#5; (3) all 6 agents have a UI path (grep/source check) — ✅ §7.2 REQ-036 row; (4) TEST_PLAN updated — ✅ this section. **Overall verdict: PASS**, subject to the honestly-recorded unexecuted items G-041-1…4 above.
+
+---
+
+# 8. Connected Story Studio flow verification — T-049 (REQ-029 / REQ-033 / REQ-036; ADR-011 + ADR-012)
+
+**Date:** 2026-12-28 · **Author:** QA agent (independent verification, read-only) · **Repo state:** main @ commit `08718e4` + uncommitted working-tree integration of T-046 (backend accept→persist→retrieve + schema hygiene) / T-047 (frontend Accept persistence + rehydration) / T-048 (integration).
+**Overall verdict:** **PASS** for T-049's acceptance criteria — every mandatory check executed and green; the ADR-011 schema-hygiene class and the ADR-012 accept→persist→approve→retrieve loop are covered by passing automated evidence. Coverage gaps recorded honestly as unverified (§8.4), never as passes.
+
+## 8.1 Commands executed (exact) — deterministic checks
+
+Environment as §1 (Windows 11 win32, PowerShell; Python 3.12; pytest 9.1.1; Node v22 via package scripts; Next.js 14.2.35; in-memory SQLite via fixtures; **no live LLM/provider calls**).
+
+| # | Command (cwd) | Exit | Result |
+|---|---|---|---|
+| 1 | `python -m pytest tests -q` (backend/) | 0 | **144 passed, 0 failed, 0 skipped** (2.05 s) — meets the 144+ bar; same 3 pre-existing deprecation warnings (httpx TestClient, 2× FastAPI `on_event`) |
+| 2 | `python -m pytest tests/test_provider.py tests/test_prompts.py tests/test_artifacts_api.py tests/test_stages_api.py tests/test_tasks.py -q` (backend/) | 0 | **63 passed** — the targeted REQ-029/033/036 + ADR-011/012 files |
+| 3 | `npx tsc --noEmit` (frontend/) | 0 | Clean — no diagnostics |
+| 4 | `npm run lint` (frontend/) | 0 | ✔ No ESLint warnings or errors |
+| 5 | `npm test` → `node --test` (frontend/) | 0 | **47 pass, 0 fail, 0 skipped** (148 ms) — 29 baseline + **18 new** `tests/accept-persist.test.cjs` |
+| 6 | `npm run build` (frontend/, **no env**) | 1 | Prerender failure `/login`: `@supabase/ssr: Your project's URL and API key are required…` — expected environment precondition, documented below; not a code defect |
+| 7 | `$env:NEXT_PUBLIC_SUPABASE_URL='https://placeholder.supabase.co'; $env:NEXT_PUBLIC_SUPABASE_ANON_KEY='placeholder-anon-key'; $env:NEXT_PUBLIC_API_URL='http://localhost:8000'; npm run build` (frontend/) | 0 | ✓ Compiled; 7/7 static pages; `/novels/[id]` 12.5 kB / 182 kB first-load |
+
+**Scope check:** `git status --porcelain` lists exactly the declared deliverables — modified `backend/app/agents/{provider,tasks}.py`, `backend/app/api/{artifacts,stages}.py`, `backend/app/db/models.py`, `backend/tests/{test_provider,test_stages_api}.py`, `frontend/app/novels/[id]/StageAgentPanel.tsx`, `frontend/lib/api.ts`, `docs/{ARCHITECTURE,DESIGN_SPEC}.md`; new `backend/app/services/artifacts.py`, `backend/tests/test_artifacts_api.py`, `frontend/tests/accept-persist.test.cjs`. No unexpected out-of-task changes; `.next/` build output is gitignored. Production/test/config files were not modified by QA.
+
+## 8.2 Check-by-check results vs criteria
+
+Legend: ✅ passing automated evidence · 🟡 verified to the stated level (inspection/static) with residual recorded · ⬜ unexecuted.
+
+| Check (source of criteria) | Evidence | Verdict & notes |
+|---|---|---|
+| **ADR-011 schema lint — every `output_schema` node typed** (ARCH §9(i), §6.1; DESIGN §12.1) | #2 `test_prompts.py::test_output_schema_fields_are_typed_json_schema` + `test_typed_output_schema_preserves_original_descriptions`: all 6 agents × all fields have `type` ∈ valid JSON types, arrays have object-valued typed `items`; `test_provider.py::test_built_model_has_type_on_every_property` / `test_built_model_array_items_are_typed` on the **emitted** `AgentOutput.model_json_schema()` for all 6 agents. | ✅ No "must have a 'type' key" 400 class possible at schema-build time; legacy plain-string nodes degrade to `str`/free-form object, never typeless `Any`. |
+| **ADR-011 — `additionalProperties:false` on every object node incl. root** | #2 `test_provider.py::test_emitted_schema_is_hygienic` (root + recursive `_walk_hygiene` over properties/items for all 6 agents), `test_built_model_root_forbids_extra_keys` (`ConfigDict(extra="forbid")`), `test_free_form_objects_stay_runtime_permissive` (hygiene is schema-emitted via `FREE_FORM_OBJECT = Annotated[dict, WithJsonSchema({...additionalProperties: False})]`, validation stays tolerant — no rigid per-item sub-schemas). | ✅ |
+| **ADR-011 — invoked via relaxed function calling, not strict `response_format`** | #2 `test_structured_output_uses_function_calling` (asserts `with_structured_output(schema, include_usage=True, method="function_calling")`), `..._without_usage_support`, `..._falls_back_when_method_unsupported` (provider without `method` kwarg degrades safely). | ✅ "No 400 across all six agents" verified per the DoD's allowed **mocked-invoke** alternative; live-provider smoke not executed (no credentials in QA env) → G-049-4. |
+| **ADR-012 — Accept persists an `ArtifactVersion` (provisional, origin=agent, source_context `{run_id}`)** | #2 `test_artifacts_api.py`: `test_artifact_kinds_includes_new_persist_targets` (`canon`/`plan`/`final_review` added; existing kinds preserved), `test_new_kinds_accepted_via_api`, `test_versions_endpoint_returns_content_and_source_context`, `test_accept_through_api_then_retrieve_in_next_agent` (POST artifacts → POST versions {origin:agent, provisional, run_id} → version row readable back). | ✅ 26 tests in `test_artifacts_api.py`, all green. |
+| **ADR-012 — Approve records `approved_version_id` (server-resolved from stage kind; explicit pointer optional)** | #2: `test_stage_kind_reverse_mapping` (all 8 stages → §4.5 kinds), `test_resolve_approved_version_id_*` (explicit-approval wins, other-stage pointers ignored, None when nothing accepted), `test_approve_endpoint_records_accepted_version_end_to_end` (Accept→Approve: `approved_version_id == version_id`, successor promoted to `in_progress`, `get_approved_artifact` resolves the approved content), `test_approve_endpoint_explicit_pointer_is_respected`, `test_approve_endpoint_without_accept_records_nothing`, `test_approve_endpoint_review_pair_records_own_versions` (structural vs editorial each pin their own `review` version). | ✅ Loop closed through the real HTTP endpoints (TestClient + isolated SQLite). |
+| **ADR-012 — next agent receives `approved_brief`/`approved_canon`/`approved_plan`** | #2: `test_world_and_cast_builder_gets_approved_brief` (brief only), `test_story_architect_gets_approved_brief_and_canon`, `test_drafting_partner_gets_all_approved_inputs`, `test_story_editor_gets_all_approved_inputs`, `test_approved_inputs_omitted_without_novel_or_content`, `test_get_approved_artifact_is_novel_scoped` (no cross-novel leak even when a stage pointer references another novel's version), resolution-order tests (stage pointer → explicit approval → current → None; version-number pointer tolerance). Production glue `worker.py:69–70` passes `novel_id` by signature → tasks.py `_approved_context` (code inspection; not directly asserted → G-049-2). | ✅ §9(ii) "Retrieve feeds forward" trio (brief→WCB, brief+canon→architect, brief+plan+canon→drafting) all green. |
+| **Frontend Accept→persist→rehydrate; Accept ≠ Approve (UI-ADR-4/5, REQ-033)** | #5 `accept-persist.test.cjs` (18): functional tests exercise `lib/api.ts` directly with stubbed fetch — `persistAcceptedArtifact` find-or-create by kind + version payload `{origin:"agent", approval_status:"provisional", source_context:{run_id}}` (incl. `writer` provenance for `final_review`); `getAcceptedArtifact` rehydrates newest readable version, tolerates metadata-only servers, never queries versions for absent artifacts; kind tables match §4.5 exactly (agent + stage incl. `final_checks→final_review`); static panel assertions — Accept routes through `persistAccept`/`AcceptBar`, local-state defect (`canonNotes`, brief-draft accept) gone, `approveStage` called from exactly one site (`handleApprove`), persisting/persisted/error states + `role=alert`/`aria-live` announcements, mount rehydration incl. `final_review`. | ✅ Panel JSX itself is source-asserted, not DOM-executed (no browser tier) → G-049-4/carried G-041-2. |
+| **REQ-029 stage→agent mapping intact after the flow changes** | #1/#2: `test_workflow.py::test_stage_agent_map_matches_approved_spec` + covers-all-stages/modes-in-prompts tests (unchanged from T-041 baseline); `test_stages_api.py` (updated +6 lines for the additive approve body) green. | ✅ |
+| **REQ-036 reachability / all 6 agents** | Renderer map grep of `StageAgentPanel.tsx`: dedicated cases for all six (`BriefCoachView`, `WorldCastView`, `StoryArchitectView`, drafting dispatch, editor dispatch, `ReadinessView`) + `GenericResultView` fallback; #5 `stage-agent-panel.test.cjs` 17 tests still green (all six renderers, served-id submission, no local constants); `test_tasks.py::test_all_agents_reachable`. | ✅ Static/API level; live walkthrough remains unexecuted (carried G-041-2). |
+| **Definition of done §9(i)/(ii) + DESIGN §12.1 checklist** | Mapped above; every item that has automated evidence passes. | ✅/🟡 as per rows. |
+
+## 8.3 Defects
+
+**No functional defects found.** All mandatory checks (#1–#5, #7) exited 0 with the expected counts; no observed behaviour contradicts REQ-029/033/036 or ADR-011/012. #6 (build without env) is an environment precondition — the placeholder-env invocation in #7 is the documented, reproducible build command.
+
+## 8.4 Recorded gaps / unverified items (never counted as passes)
+
+- **G-049-1 (Low, coverage):** No automated test asserts the **failed-run** behaviour required by ARCH §9(i) last bullet / §6.1 (run → status `failed`, safe retryable error, approved content never overwritten; allowance-exceeded → failed). `worker.py:78–88, 113–115` implements it by inspection; zero backend tests match failure assertions (`grep "failed"` over `backend/tests` → none). Add a worker failure-path test (injected raising task + seeded artifact, assert status/error + artifact bytes unchanged).
+- **G-049-2 (Low, coverage):** `test_worker.py` exercises only `brief_coach` (which takes no `novel_id`); the signature-driven `novel_id` forwarding that makes feed-forward work in production (`worker.py:69–70`) is **not directly asserted** — verified by code inspection.
+- **G-049-3 (Low, risk observation for architect):** `_build_output_model` declares every top-level `output_schema` field **required** (no per-field defaults), so a model response omitting a declared field raises a pydantic `ValidationError` → failed (safe) run. Nested creative sub-fields stay optional per ADR-011, so this matches the ADR's letter; flagged because it converts omission into failure rather than degradation.
+- **G-049-4 (Medium, environment, carried from G-041-2/G-041-4):** No live-provider smoke (true "no 400" against the API), no browser/E2E walkthrough of Accept→persist→reload→next-agent against a running backend+Supabase, and no adversarial prompt-injection eval of persisted artifact content fed forward (REQ-033/NFR-006 acceptance detail). DoD §9(i) explicitly permits the mocked-invoke alternative used here, and injection posture is supported by `approved_*` arriving as plain data strings (`test_accept_through_api_then_retrieve_in_next_agent`) + separated system policy — but the live/E2E tier stays unexecuted.
+- **G-049-5 (Low, carried G-041-3 refined):** "Accept changes no stage status" is proven by endpoint inspection (`POST /artifacts/{id}/versions` writes only `ArtifactVersion`) + single-approve-site static test; no automated API test snapshots stage statuses around an Accept. Same for REQ-033's source-byte-identity clause around a completed run.
+- Baselines moved vs §7: backend 105 → **144** (+39: schema/provider + artifacts/stages flow tests), frontend 29 → **47** (+18 accept-persist). `MODULE_TYPELESS_PACKAGE_JSON` warnings persist (perf-only, pre-existing).
+
+## 8.5 Verdict against T-049 acceptance criteria
+
+| Criterion | Status |
+|---|---|
+| Backend pytest green (144+); frontend tsc/lint/test/build green | ✅ #1 144/144; #3–#5, #7 exit 0 |
+| Schema lint passed across all 6 agents (no missing-type / additionalProperties 400 class) | ✅ #2 §8.2 rows ADR-011 (mocked-invoke alternative; live smoke gap G-049-4) |
+| Accept→persist→retrieve + approve→`approved_version_id` verified end-to-end | ✅ #2 + #5 §8.2 rows ADR-012 |
+| `docs/TEST_PLAN.md` updated with evidence + findings | ✅ this section |
+
+**T-049 overall: PASS** — recommended action for the orchestrator: attach the recorded evidence (kind `test`, exit 0) to T-049; schedule follow-ups for G-049-1/2 (worker failure-path + `novel_id`-forwarding tests, cheap test-only work) and keep the live-provider/E2E tier (G-049-4) as the standing environment gap. No production change is required to resolve this task.

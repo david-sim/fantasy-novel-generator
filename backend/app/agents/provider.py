@@ -3,7 +3,9 @@ from __future__ import annotations
 import inspect
 import json
 import os
-from typing import Any, Callable, Dict, List
+from typing import Annotated, Any, Callable, Dict, List
+
+from pydantic import WithJsonSchema
 
 _USAGE_ALIASES = {
     "input_tokens": ("input_tokens", "prompt_tokens"),
@@ -97,15 +99,32 @@ _SCALAR_PYDANTIC_TYPES: Dict[str, type] = {
     "boolean": bool,
 }
 
+# ADR-011 (docs/ARCHITECTURE.md §6.1): structured output is invoked through the
+# relaxed, non-strict function-calling path instead of OpenAI's strict
+# ``response_format`` JSON-schema mode, whose "every property required" rule is
+# incompatible with optional creative sub-fields (recurring HTTP 400s).
+_STRUCTURED_OUTPUT_METHOD = "function_calling"
+
+# ADR-011 hygiene: free-form object nodes stay plain ``dict`` at validation
+# time (the tolerant frontend normalizers are the compatibility layer), but the
+# *emitted* JSON Schema serialises them as
+# ``{"type": "object", "additionalProperties": false}`` with no required
+# sub-properties, so the schema stays valid for a future strict-mode re-enable
+# without over-constraining the payload shape.
+FREE_FORM_OBJECT = Annotated[
+    dict,
+    WithJsonSchema({"type": "object", "additionalProperties": False}),
+]
+
 
 def _pydantic_type(node: Any) -> Any:
     """Map one JSON-Schema node to a concrete pydantic annotation.
 
     Guarantees the generated schema always carries a ``type``: a bare ``Any``
-    serialises to ``{}`` (no type), which strict ``response_format`` providers
-    reject with HTTP 400. Unknown/legacy shapes degrade to ``dict`` (or ``str``
-    for a plain description string) rather than ``Any`` so the emitted schema
-    stays valid.
+    serialises to ``{}`` (no type), which providers reject with HTTP 400.
+    Unknown/legacy shapes degrade to a free-form object (or ``str`` for a
+    plain description string) rather than ``Any`` so the emitted schema stays
+    valid and hygienic (ADR-011).
     """
     if isinstance(node, dict):
         kind = node.get("type")
@@ -114,11 +133,11 @@ def _pydantic_type(node: Any) -> Any:
         if kind == "array":
             return List[_pydantic_type(node.get("items") or {"type": "object"})]
         if kind == "object":
-            return dict
+            return FREE_FORM_OBJECT
     elif isinstance(node, str):
         # Legacy: a plain description string carried no type; treat it as text.
         return str
-    return dict
+    return FREE_FORM_OBJECT
 
 
 def _field_description(node: Any) -> str:
@@ -135,15 +154,44 @@ def _build_output_model(output_schema: dict) -> Any:
 
     Each field is annotated with a concrete type derived from its schema node,
     so every generated JSON-Schema property carries a ``type`` (never an empty
-    schema). Raises on an empty schema — callers guard for that first.
+    schema). The root model is built with ``ConfigDict(extra="forbid")`` so the
+    serialised schema declares ``additionalProperties: false`` (ADR-011
+    hygiene); nested free-form objects stay permissive at validation time.
+    Raises on an empty schema — callers guard for that first.
     """
-    from pydantic import Field, create_model
+    from pydantic import BaseModel, ConfigDict, Field, create_model
+
+    class _AgentOutputBase(BaseModel):
+        # extra="forbid" -> root schema emits "additionalProperties": false.
+        model_config = ConfigDict(extra="forbid")
 
     fields = {
         name: (_pydantic_type(node), Field(description=_field_description(node)))
         for name, node in output_schema.items()
     }
-    return create_model("AgentOutput", **fields)
+    return create_model("AgentOutput", __base__=_AgentOutputBase, **fields)
+
+
+def _supports_method_kwarg(llm: Any) -> bool:
+    """Whether this provider's ``with_structured_output`` accepts ``method``."""
+    try:
+        return "method" in inspect.signature(llm.with_structured_output).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _structured_chain(llm: Any, output_model: Any, **kwargs: Any) -> Any:
+    """Build a structured-output runnable using relaxed function calling.
+
+    ADR-011: pass ``method="function_calling"`` so providers use the
+    non-strict tool/function-calling path instead of the strict
+    ``response_format`` JSON-schema mode (which 400s on the creative-field
+    schemas). A provider whose ``with_structured_output`` does not accept the
+    ``method`` keyword falls back to its default path.
+    """
+    if _supports_method_kwarg(llm):
+        return llm.with_structured_output(output_model, method=_STRUCTURED_OUTPUT_METHOD, **kwargs)
+    return llm.with_structured_output(output_model, **kwargs)
 
 
 def _build_llm() -> Any:
@@ -176,12 +224,12 @@ def _langchain_model(system_prompt: str, user_text: str, output_schema: dict) ->
         chain: Any = None
         if _supports_include_usage(llm):
             try:
-                chain = llm.with_structured_output(Output, include_usage=True)
+                chain = _structured_chain(llm, Output, include_usage=True)
             except TypeError:  # provider rejects the kwarg despite advertising it
                 chain = None
         if chain is None:
             # No usage reporting on the structured path: fall back, usage stays empty.
-            result = llm.with_structured_output(Output).invoke(messages)
+            result = _structured_chain(llm, Output).invoke(messages)
             return {"result": _structured_result(result), "usage": {}}
         payload = chain.invoke(messages)
         return {"result": _structured_result(payload), "usage": _extract_usage(payload)}
