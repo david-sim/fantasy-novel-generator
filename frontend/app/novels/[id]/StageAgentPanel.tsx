@@ -8,11 +8,13 @@ import {
   approveGateFor,
   approveStage,
   buildAnsweredQuestionsInstruction,
+  collectAnsweredQuestions,
   createAgentRun,
   getAcceptedArtifact,
   getAgentRun,
   getProposeInstruction,
   humanizeIdentifier,
+  mergeAnsweredQuestions,
   modePresentation,
   normalizeArchitectOutline,
   normalizeBriefCoachResult,
@@ -21,8 +23,11 @@ import {
   normalizeStoryEditorFindings,
   normalizeWorldCastProposals,
   persistAcceptedArtifact,
+  prefillAnswersFromHistory,
+  questionMatchKey,
   updateChapter,
   type AgentRunStatus,
+  type AnsweredQuestionPair,
   type ChapterOut,
   type Stage,
   type StageStatus,
@@ -302,28 +307,38 @@ function NoteList({ heading, items }: { heading: string; items: string[] }) {
 }
 
 /**
- * The panel's single explicit enqueue path, handed to result views (T-057).
- * `submit` runs the SAME one-POST path as the Ask button (`handleAsk` →
- * `createAgentRun`); views never call the API directly and nothing auto-runs
- * (REQ-031). Null in read-only views (the accepted-artifact tab), so the
- * answer loop only appears on live run results.
+ * The panel's single explicit enqueue path, handed to result views (T-057,
+ * multi-turn per T-060). `submit` runs the SAME one-POST path as the Ask
+ * button (`handleAsk` → `createAgentRun`); views never call the API directly
+ * and nothing auto-runs (REQ-031). `accumulated` is the FULL Q/A history after
+ * the current round is merged in — the panel stores it so the next round
+ * pre-fills from it. Null in read-only views (the accepted-artifact tab), so
+ * the answer loop only appears on live run results.
  */
 interface AskWithAnswers {
-  submit: (instruction: string) => void | Promise<void>;
+  submit: (
+    instruction: string,
+    accumulated: readonly AnsweredQuestionPair[]
+  ) => void | Promise<void>;
+  /** Every Q/A pair answered so far in this stage's clarification loop. */
+  history: readonly AnsweredQuestionPair[];
   /** True while a run is submitting/active — never enqueue a second one. */
   busy: boolean;
   agentName: string;
 }
 
 /**
- * "Answer these" box shared by the question-returning agents (T-057 fix 1):
- * a labelled textarea for the author's answers plus ONE "Ask with my answers"
- * button that enqueues exactly one follow-up run through `ask.submit`, with
- * the author's answers as the instruction and the original questions kept as
- * visible context (`buildAnsweredQuestionsInstruction`). Nothing runs until
- * the author presses the button.
+ * Per-question answer form shared by every question-returning agent (T-060):
+ * each returned question renders with its OWN labelled answer textarea (stable
+ * ids keyed by question index), the questions stay visible as the labels, and
+ * ONE "Send my answers" button enqueues exactly one follow-up run through
+ * `ask.submit`. The loop is multi-turn: inputs pre-fill from the accumulated
+ * history (`prefillAnswersFromHistory`), submitted answers merge into that
+ * history (`mergeAnsweredQuestions`), and the composed instruction carries
+ * every prior round's Q/A pairs so the agent stops re-asking settled ones.
+ * Nothing runs until the author presses the button (REQ-031).
  */
-function AnswerQuestions({
+function QuestionAnswerForm({
   heading,
   hint,
   questions,
@@ -337,45 +352,87 @@ function AnswerQuestions({
   purpose: string;
 }) {
   const fieldId = useId();
-  const [answers, setAnswers] = useState("");
-  const trimmed = answers.trim();
+  // Answers per question index; earlier rounds arrive pre-filled so the
+  // author only adds or edits the genuinely new questions.
+  const [answers, setAnswers] = useState<Record<number, string>>(() =>
+    prefillAnswersFromHistory(questions, ask.history)
+  );
+  const answered = collectAnsweredQuestions(questions, answers);
+  const accumulated = mergeAnsweredQuestions(ask.history, answered);
+  const canSubmit = answered.length > 0;
+  // Which displayed questions already have an answer on the record from an
+  // earlier round (drives the "carried over" affordance and progress note).
+  const historyKeys = useMemo(
+    () => new Set(ask.history.map((entry) => questionMatchKey(entry.question))),
+    [ask.history]
+  );
+
   return (
     <div
       role="group"
-      aria-label={heading}
+      aria-labelledby={`${fieldId}-heading`}
       className="mt-3 rounded border border-indigo-200 bg-indigo-50/60 p-3"
     >
-      <label htmlFor={fieldId} className="block text-sm font-medium text-gray-700">
-        {heading} — your answers
-      </label>
-      <textarea
-        id={fieldId}
-        rows={4}
-        value={answers}
-        onChange={(event) => setAnswers(event.target.value)}
-        aria-describedby={`${fieldId}-hint`}
-        placeholder="Answer each question, one per line…"
-        disabled={ask.busy}
-        className="mt-1 w-full rounded border border-gray-300 bg-white px-3 py-2 text-sm leading-relaxed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-      />
+      <p id={`${fieldId}-heading`} className="text-sm font-medium text-gray-700">
+        {heading}
+      </p>
       <p id={`${fieldId}-hint`} className="mt-1 text-xs text-gray-600">
         {hint}
       </p>
-      <div className="mt-2 flex flex-wrap items-center gap-3">
+      <ol className="mt-3 space-y-3">
+        {questions.map((question, index) => {
+          const inputId = `${fieldId}-q-${index}`;
+          const value = answers[index] ?? "";
+          const carriedOver = historyKeys.has(questionMatchKey(question));
+          return (
+            <li key={inputId}>
+              <label htmlFor={inputId} className="block text-sm font-medium text-gray-700">
+                {question}
+                {carriedOver && (
+                  <span className="ml-2 text-xs font-normal text-gray-500">
+                    (carried over from your earlier answer — edit to update)
+                  </span>
+                )}
+              </label>
+              <textarea
+                id={inputId}
+                rows={2}
+                value={value}
+                onChange={(event) =>
+                  setAnswers((current) => ({ ...current, [index]: event.target.value }))
+                }
+                aria-describedby={`${fieldId}-hint`}
+                disabled={ask.busy}
+                placeholder="Type your answer… (leave empty to skip this question)"
+                className="mt-1 w-full rounded border border-gray-300 bg-white px-3 py-2 text-sm leading-relaxed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              />
+            </li>
+          );
+        })}
+      </ol>
+      <div className="mt-3 flex flex-wrap items-center gap-3">
         <button
           type="button"
-          disabled={ask.busy || trimmed === ""}
+          disabled={ask.busy || !canSubmit}
           aria-label={`Ask ${ask.agentName} with my answers`}
-          onClick={() => void ask.submit(buildAnsweredQuestionsInstruction(questions, answers, purpose))}
+          onClick={() =>
+            void ask.submit(buildAnsweredQuestionsInstruction(accumulated, purpose), accumulated)
+          }
           className="rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
         >
-          {ask.busy ? "Working…" : "Ask with my answers"}
+          {ask.busy ? "Working…" : "Send my answers"}
         </button>
-        {trimmed === "" && !ask.busy && (
-          <span className="text-xs text-gray-500">
-            Write an answer to enable the follow-up request.
-          </span>
-        )}
+        <p aria-live="polite" className="text-xs text-gray-500">
+          {ask.busy
+            ? "Working…"
+            : canSubmit
+              ? `${answered.length} of ${questions.length} answered${
+                  accumulated.length > answered.length
+                    ? ` — sending ${accumulated.length} in total, including your earlier rounds.`
+                    : "."
+                }`
+              : "Answer at least one question to enable the follow-up request."}
+        </p>
       </div>
     </div>
   );
@@ -418,20 +475,22 @@ function BriefCoachView({
 
   return (
     <div className="mt-4">
-      <NoteList heading="Clarifying questions" items={data.questions} />
-
-      {/* Questions-only deadlock fix (T-057): when the run returned clarifying
-          questions but no enhanced brief yet, the author gets an explicit
-          answer field + a single "Ask with my answers" enqueue — the Accept
-          bar below only appears once a brief candidate exists. */}
-      {ask !== null && data.questions.length > 0 && data.briefFields.length === 0 && (
-        <AnswerQuestions
+      {/* Multi-turn clarification loop (T-060): while the run returns questions
+          and no enhanced brief exists yet, EVERY question gets its own answer
+          field, pre-filled from the accumulated history; once a brief candidate
+          arrives the form hides and the Accept affordance below takes over —
+          that is the loop's natural termination. Read-only views (ask=null)
+          and brief-already-returned states keep the plain question list. */}
+      {ask !== null && data.questions.length > 0 && data.briefFields.length === 0 ? (
+        <QuestionAnswerForm
           heading="Answer the questions"
-          hint="Answer these, then ask again to get your enhanced brief — nothing runs until you press the button."
+          hint="Each question has its own box — answer any you like, then send once. Your answers carry across every round, so the coach won't re-ask settled ones. Nothing runs until you press the button."
           questions={data.questions}
           ask={ask}
-          purpose="Use my answers to produce the enhanced brief now."
+          purpose="Use my answers to produce the enhanced brief now. If nothing essential is still missing, return the enhanced brief instead of more questions."
         />
+      ) : (
+        <NoteList heading="Clarifying questions" items={data.questions} />
       )}
 
       {data.briefFields.length > 0 && (
@@ -596,6 +655,16 @@ function WorldCastView({
     }
   }
 
+  /**
+   * Multi-turn loop parity (T-060): every record's open questions across the
+   * whole proposal set feed ONE per-question form (record name prefixes each
+   * question for context), submitted in a single explicit re-ask. While the
+   * form is up it replaces the per-record "Open questions" lists — the form's
+   * labels keep every question visible, so nothing is shown twice.
+   */
+  const answerFormOpen =
+    ask !== null && data.records.some((record) => record.openQuestions.length > 0);
+
   return (
     <div className="mt-4">
       <p className="text-xs text-gray-500">
@@ -640,7 +709,7 @@ function WorldCastView({
               </p>
             )}
             <NoteList heading="Relationships" items={record.relationships} />
-            <NoteList heading="Open questions" items={record.openQuestions} />
+            {!answerFormOpen && <NoteList heading="Open questions" items={record.openQuestions} />}
             <div className="mt-3">
               {accept ? (
                 <button
@@ -666,15 +735,17 @@ function WorldCastView({
 
       <NoteList heading="Proposed relationship changes (provisional)" items={data.relationshipChanges} />
 
-      {/* Answer-loop parity (T-057): collect every record's open questions so
-          the author can answer them and re-ask in one explicit action. */}
-      {ask !== null && data.records.some((record) => record.openQuestions.length > 0) && (
-        <AnswerQuestions
+      {/* Multi-turn answer loop (T-060): one per-question form for every
+          record's open questions; answers accumulate across rounds. */}
+      {answerFormOpen && ask !== null && (
+        <QuestionAnswerForm
           heading="Answer the open questions"
-          hint="Answer these, then ask again to refine the world and cast — nothing runs until you press the button."
-          questions={data.records.flatMap((record) => record.openQuestions)}
+          hint="Each open question has its own box — answer any you like, then send once. Your answers carry across every round, so the builder won't re-ask settled ones. Nothing runs until you press the button."
+          questions={data.records.flatMap((record) =>
+            record.openQuestions.map((question) => `${record.name}: ${question}`)
+          )}
           ask={ask}
-          purpose="Use my answers to resolve the open questions in your proposals."
+          purpose="Use my answers to resolve the open questions in your proposals. If a question below is already answered, don't ask it again."
         />
       )}
 
@@ -805,17 +876,20 @@ function StoryArchitectView({
       <NoteList heading="Scene cards" items={data.sceneCards} />
       <NoteList heading="Risks & pacing flags" items={data.risks} />
       <NoteList heading="Assumptions to confirm" items={data.assumptions} />
-      <NoteList heading="Open questions" items={data.openQuestions} />
 
-      {/* Answer-loop parity (T-057): open questions feed the next plan pass. */}
-      {ask !== null && data.openQuestions.length > 0 && (
-        <AnswerQuestions
+      {/* Multi-turn clarification loop (T-060): open questions get per-question
+          answer fields whose history accumulates across rounds; once the
+          architect returns a clean plan the form hides and Accept remains. */}
+      {ask !== null && data.openQuestions.length > 0 ? (
+        <QuestionAnswerForm
           heading="Answer the open questions"
-          hint="Answer these, then ask again to refine the plan — nothing runs until you press the button."
+          hint="Each question has its own box — answer any you like, then send once. Your answers carry across every round, so the architect won't re-ask settled ones. Nothing runs until you press the button."
           questions={data.openQuestions}
           ask={ask}
-          purpose="Use my answers to refine the plan."
+          purpose="Use my answers to refine the plan. If nothing essential is still missing, return the refined plan instead of more questions."
         />
+      ) : (
+        <NoteList heading="Open questions" items={data.openQuestions} />
       )}
 
       {accept ? (
@@ -1001,12 +1075,12 @@ function ResultRegion({
           )}
           <StoryEditorResults runId={runId} mode={mode} result={result} />
           {ask !== null && queries.length > 0 && (
-            <AnswerQuestions
+            <QuestionAnswerForm
               heading="Answer the queries"
-              hint="Answer these, then ask again so the next pass can judge with your replies in mind — nothing runs until you press the button."
+              hint="Each query has its own box — answer any you like, then send once. Your answers carry across every round, so the editor won't re-ask settled ones. Nothing runs until you press the button."
               questions={queries}
               ask={ask}
-              purpose="Use my answers to your review queries on the next pass."
+              purpose="Use my answers to your review queries on the next pass. If a query below is already answered, don't ask it again."
             />
           )}
         </div>
@@ -1410,6 +1484,11 @@ export default function StageAgentPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [approving, setApproving] = useState(false);
   const [stillWorking, setStillWorking] = useState(false);
+  // Multi-turn clarification history (T-060): every Q/A pair the author has
+  // sent in this stage's answer loop, across all rounds. The panel is mounted
+  // per stage (`key={stage.stage_type}` in NovelStudioShell), so switching
+  // stages naturally resets the loop.
+  const [answerHistory, setAnswerHistory] = useState<readonly AnsweredQuestionPair[]>([]);
   const startedAtRef = useRef<number | null>(null);
   // Propose-first flow (DESIGN_SPEC §3.13): the GET prefill state machine —
   // idle → prefilling → prefilled | prefill-error. It NEVER submits a run.
@@ -1489,17 +1568,21 @@ export default function StageAgentPanel({
   const busy = submitting || runStatus === "queued" || runStatus === "running";
   const displayName = typeof agentId === "string" ? agentDisplayName(agentId) : null;
 
-  // Explicit answer→re-ask enqueue handed to the result views (T-057 fix 1).
-  // `submit` mirrors an edited instruction into the field and routes through
-  // the single `handleAsk` POST path — no second call site, no auto-run.
+  // Explicit answer→re-ask enqueue handed to the result views (T-057 fix 1,
+  // multi-turn per T-060). `submit` stores the accumulated Q/A history (used
+  // to pre-fill the next round), mirrors the composed instruction into the
+  // editable field, and routes through the single `handleAsk` POST path — no
+  // second call site, no auto-run.
   const askWithAnswers: AskWithAnswers | null =
     typeof agentId === "string"
       ? {
-          submit: (next: string) => {
+          submit: (next: string, accumulated: readonly AnsweredQuestionPair[]) => {
+            setAnswerHistory(accumulated);
             setInstruction(next);
             if (prefillState === "prefilled") setPrefillState("idle");
             return handleAsk(next);
           },
+          history: answerHistory,
           busy,
           agentName: displayName ?? "the agent",
         }

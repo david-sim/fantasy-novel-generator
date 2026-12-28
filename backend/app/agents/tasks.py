@@ -2,9 +2,14 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from app.agents.prompts import get_prose_defaults
 from app.agents.retrieval import retrieve
 from app.agents.runner import run_agent
 from app.services.artifacts import get_approved_artifact
+
+# The Novel columns the Creative Brief stage edits; they are exactly what
+# ``brief_coach`` declares as ``current_brief_fields`` (prompts.json).
+_BRIEF_FIELDS: tuple[str, ...] = ("title", "genre", "tone", "themes", "synopsis")
 
 
 def _retrieve_canon(novel_id: int, kinds: dict[str, str]) -> dict[str, Any]:
@@ -55,8 +60,90 @@ def _chapter_content(novel_id: int | None, chapter_id: int | None) -> str | None
         return None
 
 
-def brief_coach(instruction: str, *, prose_config: dict[str, Any] | None = None, invoke: Callable[[dict], dict] | None = None) -> dict:
-    return run_agent("brief_coach", {"instruction": instruction}, invoke=invoke, prose_config=prose_config)
+def _clean_brief_fields(values: dict[str, Any]) -> dict[str, str]:
+    """Trim the novel's brief fields and drop the ones with nothing in them.
+
+    Declared order is preserved so ``current_brief_fields`` reads the same on
+    every run; an omitted key means the author has not answered it yet.
+    """
+    cleaned: dict[str, str] = {}
+    for name in _BRIEF_FIELDS:
+        value = values.get(name)
+        if value is None:
+            continue
+        text = (value if isinstance(value, str) else str(value)).strip()
+        if text:
+            cleaned[name] = text
+    return cleaned
+
+
+def _novel_fields(novel_id: int | None) -> dict[str, str]:
+    """The novel's own brief fields as plain strings, empty/None values omitted.
+
+    Values are read *inside* the session so the caller never touches a detached
+    row, and lookups are best-effort like the other optional context: a missing
+    novel, or an unreachable DB, degrades to ``{}`` rather than losing a run.
+    """
+    if not novel_id:
+        return {}
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.orm import Session
+
+    from app.db.models import Novel, engine
+
+    try:
+        with Session(engine) as session:
+            novel = session.get(Novel, novel_id)
+            if novel is None:
+                return {}
+            row = {name: getattr(novel, name, None) for name in _BRIEF_FIELDS}
+    except SQLAlchemyError:
+        return {}
+    return _clean_brief_fields(row)
+
+
+def _brief_inputs(fields: dict[str, str]) -> dict[str, Any]:
+    """Seed ``brief_coach``'s declared inputs from the novel's own fields.
+
+    ``author_idea`` is the synopsis the author wrote; with no synopsis it falls
+    back to title + genre so there is still a premise to react to. Only fields
+    that actually have a value are reported, so the coach can tell "empty" from
+    "answered". Returns ``{}`` when the novel carries nothing yet.
+    """
+    fields = _clean_brief_fields(fields)
+    inputs: dict[str, Any] = {}
+    idea = fields.get("synopsis")
+    if not idea:
+        idea = " — ".join(part for part in (fields.get("title"), fields.get("genre")) if part)
+    if idea:
+        inputs["author_idea"] = idea
+    if fields:
+        inputs["current_brief_fields"] = dict(fields)
+    return inputs
+
+
+def brief_coach(
+    instruction: str,
+    *,
+    novel_id: int | None = None,
+    prose_config: dict[str, Any] | None = None,
+    invoke: Callable[[dict], dict] | None = None,
+) -> dict:
+    """Run the brief coach with the novel's own context, not only the instruction.
+
+    ``prompts.json`` declares the inputs ``author_idea``, ``current_brief_fields``
+    and ``instruction``, and the inputs dict is what the provider serialises into
+    the model call (``provider.default_invoke``). Passing only the instruction
+    forced the coach to interrogate the author for the title/genre/tone/themes
+    and POV/tense/chapter-length they already have (T-059). The prose defaults
+    travel in ``inputs`` as well as ``prose_config`` because the brief coach's
+    system prompt carries no ``{pov}``-style placeholders to render.
+    """
+    prose = dict(get_prose_defaults() if prose_config is None else prose_config)
+    inputs: dict[str, Any] = {"instruction": instruction}
+    inputs.update(_brief_inputs(_novel_fields(novel_id)))
+    inputs["prose_config"] = prose
+    return run_agent("brief_coach", inputs, invoke=invoke, prose_config=prose)
 
 
 def world_and_cast_builder(instruction: str, *, novel_id: int | None = None, prose_config: dict[str, Any] | None = None, invoke: Callable[[dict], dict] | None = None) -> dict:

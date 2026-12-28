@@ -1001,34 +1001,113 @@ export function hasDedicatedRenderer(agentId: string): boolean {
 }
 
 /* --------------------------------------------------------------------------
- * Answer-loop + chapter-section helpers (T-057 UX fixes). Pure, exported and
- * unit-tested under `node --test` — the .tsx views consume these, they never
- * re-implement the rules inline.
+ * Answer-loop + chapter-section helpers (T-057 UX fixes; T-060 per-question,
+ * multi-turn upgrade). Pure, exported and unit-tested under `node --test` —
+ * the .tsx views consume these, they never re-implement the rules inline.
  * ------------------------------------------------------------------------ */
 
+/** One question the agent asked plus the answer the author chose to give. */
+export interface AnsweredQuestionPair {
+  question: string;
+  answer: string;
+}
+
 /**
- * Compose the follow-up instruction for an explicit "Ask with my answers"
- * press: the author's answers lead (they ARE the instruction), the questions
- * the agent asked ride along as visible context, and `purpose` names what the
- * next pass should do with them.
+ * Normalization used to recognize the SAME question across clarification
+ * rounds (pre-fill + accumulation): trim, casefold, collapse whitespace.
+ */
+export function questionMatchKey(question: string): string {
+  return question.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/**
+ * Build the per-question (question, answer) pairs the author actually filled
+ * in from `QuestionAnswerForm`'s index-keyed answer map. Blank answers (and
+ * blank questions) are skipped, and every value is trimmed.
+ */
+export function collectAnsweredQuestions(
+  questions: readonly string[],
+  answers: Readonly<Record<number, string | undefined>>
+): AnsweredQuestionPair[] {
+  return questions
+    .map((question, index) => ({
+      question: question.trim(),
+      answer: (answers[index] ?? "").trim(),
+    }))
+    .filter((entry) => entry.question !== "" && entry.answer !== "");
+}
+
+/**
+ * Accumulate the clarification history across rounds: pairs keep first-seen
+ * order and first-seen question wording, a newer answer to an already-answered
+ * question overwrites the older one (matched case/whitespace-insensitively),
+ * and blank pairs are dropped. This is what stops the agent re-asking settled
+ * questions (T-060 multi-turn).
+ */
+export function mergeAnsweredQuestions(
+  prior: readonly AnsweredQuestionPair[],
+  next: readonly AnsweredQuestionPair[]
+): AnsweredQuestionPair[] {
+  const merged = new Map<string, AnsweredQuestionPair>();
+  for (const entry of [...prior, ...next]) {
+    const question = entry.question.trim();
+    const answer = entry.answer.trim();
+    if (question === "" || answer === "") continue;
+    const key = questionMatchKey(question);
+    const existing = merged.get(key);
+    if (existing) existing.answer = answer;
+    else merged.set(key, { question, answer });
+  }
+  return [...merged.values()];
+}
+
+/**
+ * Pre-fill the per-question inputs from the accumulated history so round N
+ * only asks the author to add or edit the genuinely new questions. Keyed by
+ * question index; questions never answered before get no entry (empty box).
+ */
+export function prefillAnswersFromHistory(
+  questions: readonly string[],
+  history: readonly AnsweredQuestionPair[]
+): Record<number, string> {
+  const answered = new Map<string, string>();
+  for (const entry of history) {
+    const question = entry.question.trim();
+    const answer = entry.answer.trim();
+    if (question === "" || answer === "") continue;
+    const key = questionMatchKey(question);
+    if (!answered.has(key)) answered.set(key, answer);
+  }
+  const prefilled: Record<number, string> = {};
+  questions.forEach((question, index) => {
+    const prior = answered.get(questionMatchKey(question));
+    if (prior) prefilled[index] = prior;
+  });
+  return prefilled;
+}
+
+/**
+ * Compose the follow-up instruction for an explicit "Send my answers" press:
+ * EVERY accumulated Q/A pair (rounds 1..N, not just the current round) rides
+ * along as a numbered pair, with `purpose` naming what the next pass should
+ * do. Unanswered questions are simply skipped — the loop ends when the agent
+ * returns its final output instead of further questions.
  */
 export function buildAnsweredQuestionsInstruction(
-  questions: readonly string[],
-  answers: string,
+  history: readonly AnsweredQuestionPair[],
   purpose?: string
 ): string {
-  const answerText = answers.trim();
-  const questionList = questions.map((question) => question.trim()).filter(Boolean);
-  if (questionList.length === 0) return answerText;
+  const entries = history
+    .map((entry) => ({ question: entry.question.trim(), answer: entry.answer.trim() }))
+    .filter((entry) => entry.question !== "" && entry.answer !== "");
+  if (entries.length === 0) return "";
   const closing = purpose?.trim() || "Use my answers in your next pass.";
-  return [
-    answerText,
-    "",
-    "Answering your questions:",
-    ...questionList.map((question) => `- ${question}`),
-    "",
-    closing,
-  ].join("\n");
+  const lines: string[] = ["My answers — every round so far. Do not ask these again:", ""];
+  entries.forEach((entry, index) => {
+    lines.push(`Q${index + 1}: ${entry.question}`, `A${index + 1}: ${entry.answer}`, "");
+  });
+  lines.push(closing);
+  return lines.join("\n");
 }
 
 /**

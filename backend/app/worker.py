@@ -66,6 +66,9 @@ def run_agent_job(run_id: str, novel_id: int, agent_id: str, mode: str | None = 
             kwargs["selected_text"] = selected_text
         if "mode" in params and mode:
             kwargs["mode"] = mode
+        # Signature-driven: every task declaring ``novel_id`` (including
+        # ``brief_coach``, which seeds author_idea/current_brief_fields from the
+        # novel) receives it so the agent sees the novel's own context.
         if "novel_id" in params and novel_id:
             kwargs["novel_id"] = novel_id
         # §4.7.4: per-chapter draft/review scoping (chapter-aware tasks only).
