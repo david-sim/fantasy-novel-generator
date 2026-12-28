@@ -172,3 +172,55 @@ Requirements intentionally out of this plan's requested list (REQ-003, REQ-016 r
 ---
 
 *Evidence record status: all five commands above were executed successfully with the exact results shown; attachment to harness task T-024 via `harness_task.add_evidence` was rejected because the orchestrator set T-024 to `BLOCKED (RETRY_CAP: "Unable to execute command: node --test")` at 13:54:26Z — a permission-allowlist rejection of the bare `node --test` invocation that this run resolved by executing the identical command through `npm test` (frontend package script). QA may not change task status; six prepared evidence records (kind test/command/review, exitCode 0, verdict PASS, plus the gap-analysis review) are reported to the orchestrator and must be attached once T-024 returns to RUNNING/VERIFYING. Until then this file section 2 is the authoritative evidence log. Unexecuted checks are recorded as gaps, never as passes. This document does not mark any requirement "implemented"; it records what the deterministic suite verifies today.*
+
+---
+
+# 7. Story Studio wiring verification — T-041 (REQ-029…REQ-036)
+
+**Date:** 2026-12-28 · **Author:** QA agent (independent verification) · **Repo state:** `main` @ commit `4eaa125` + integrated uncommitted changes from T-038 (backend wiring) / T-039 (frontend panels) / T-040 (integration).
+**Verdict:** **PASS** for T-041's acceptance criteria — all deterministic checks green; mapping, state machine, 409 guards and static reachability verified. Two acceptance-criteria details (REQ-033 byte-identity runs, live/browser E2E of REQ-031/035/036) remain **unexecuted** for environment reasons and are recorded as such, never as passes (§7.4).
+
+## 7.1 Commands executed (exact) — all deterministic checks
+
+Environment as §1 (Windows 11 win32, PowerShell; Python 3.12.1, pytest 9.1.1; Node v22.x via package scripts; Next.js 14.2.35; in-memory SQLite; **no live LLM/provider calls**).
+
+| # | Command (cwd) | Exit | Result |
+|---|---|---|---|
+| 1 | `python -m pytest tests -q` (backend/) | 0 | **105 passed, 0 failed, 0 skipped** (1.19 s) — matches the expected 105; 3 pre-existing deprecation warnings (httpx TestClient, 2× FastAPI `on_event` @ `app/main.py:56`) |
+| 2 | `python -m pytest tests/test_workflow.py tests/test_stages_api.py tests/test_workflow_api.py -v` (backend/) | 0 | **32/32 passed** (named, §7.2) |
+| 3 | `npx tsc --noEmit` (frontend/) | 0 | Clean — no diagnostics |
+| 4 | `npm run lint` (frontend/) | 0 | ✔ No ESLint warnings or errors |
+| 5 | `npm test` → `node --test` (frontend/) | 0 | **29 pass, 0 fail, 0 skipped** (110 ms) — 12 baseline + **17 new** `tests/stage-agent-panel.test.cjs` wiring tests |
+| 6 | `$env:NEXT_PUBLIC_SUPABASE_URL='https://placeholder.supabase.co'; $env:NEXT_PUBLIC_SUPABASE_ANON_KEY='placeholder-anon-key'; $env:NEXT_PUBLIC_API_URL='http://localhost:8000'; npm run build` (frontend/) | 0 | ✓ Compiled; 7/7 pages generated; `/novels/[id]` 10.7 kB / 180 kB first-load |
+
+**Scope check:** `git status --porcelain` / `git diff --stat` touch only in-scope files — `backend/app/services/workflow.py`, `backend/app/api/stages.py`, `backend/tests/test_workflow.py`, `test_workflow_api.py`, new `test_stages_api.py`; `frontend/app/novels/[id]/{StageAgentPanel.tsx (new), StageRail.tsx, DraftingPanel.tsx, ReviewPanel.tsx, page.tsx}`, `frontend/lib/api.ts`, new `frontend/tests/stage-agent-panel.test.cjs`; `docs/*` (requirements amendment). No unexpected out-of-task changes.
+
+## 7.2 Requirement-by-requirement results
+
+Legend: ✅ verified by passing automated evidence · 🟡 verified to the level below with a recorded inspection/static component · ⬜ unexecuted (never counted as a pass).
+
+| REQ | Evidence (command #, test names) | Verdict & notes |
+|---|---|---|
+| REQ-029 Stage→agent mapping | #2: `test_stage_agent_map_matches_approved_spec`, `test_stage_agent_map_covers_all_stages_and_agents` (bound agents == `prompts.json` all 6; `story_editor` bound only to stages 5+6; `final_checks` → `None`), `test_stage_agent_map_modes_exist_in_prompts`, `test_stage_ui_fields_shape`; `test_get_stages_returns_agent_binding_fields`; #5: tests 5–10 (all 6 renderers, served-id submission, no `const AGENT_ID`/local stage→agent table). Grep confirmed `STAGE_AGENT_MAP` in `workflow.py:30–71` equals the §4.1 table verbatim, incl. draft modes `brainstorm/continue/draft/rewrite` and editorial modes `line_copy`-first. | ✅ |
+| REQ-030 Manual start on creation | #2: `test_ensure_stages_first_in_progress_rest_locked` + `test_get_stages_first_in_progress_rest_locked` assert `[in_progress, locked ×7]` in pipeline order (service + HTTP). **Note:** stage rows are materialized lazily by `GET /stages`/approve (`ensure_stages`), matching ARCHITECTURE §5 line for the endpoint — `POST /api/novels` itself only inserts the Novel row. "Zero runs/jobs enqueued by creation" holds by **inspection** (the only enqueue call site is `POST /api/novels/{id}/agent-runs`, `backend/app/api/agent_runs.py:34`; `ensure_stages`/`create_novel` touch no queue or `AgentRun`), but **no test explicitly asserts zero run rows** after creation — recorded gap G-041-1. | 🟡 (gap noted) |
+| REQ-031 Author-triggered runs | #5 test 13: `handleAsk` bound only to the Ask button `onClick`, no `useEffect` triggers a run; grep shows the single `createAgentRun` call site is `handleAsk` (`StageAgentPanel.tsx:913`); page load is a server component that fetches only the novel; rail only calls `getStages`/`approveStage`. The runtime negative test (load → navigate → approve → assert no run row) is **not automated** (no browser E2E tier) — gap G-041-2. | 🟡 (static verified; runtime negative test unexecuted) |
+| REQ-032 Approval advances pipeline | #2: `test_approve_locked_stage_returns_409`, `test_approve_already_approved_returns_409`, `test_approve_advances_exactly_one_stage`, `test_full_pipeline_one_in_progress_at_every_step` (drives all 8 approvals, asserts exactly one `in_progress`/approvable at each step, later stages remain locked and 409-guarded, completion = 8×approved), plus service-level `test_full_pipeline_exactly_one_in_progress`, `test_approve_allowed_from_needs_review`, `test_approve_unlocks_next`. #5 test 11: Approve rendered only for `in_progress`/`needs_review` in **both** rail and panel. | ✅ |
+| REQ-033 Candidate-only output | Not in T-041's harness requirement list; verified by **inspection only**: worker (`app/worker.py:51–110`) writes solely `AgentRun` status/result and the usage ledger — no artifact/manuscript/canon mutation; every accept/add/insert handler in `StageAgentPanel.tsx` sets session-local React state, with explicit "nothing is sent to the server automatically" copy; `ReviewPanel` findings are read-only (no apply action). The acceptance-criteria byte-identity test per agent is **unexecuted** — gap G-041-3. | 🟡 (inspection; no automated test) |
+| REQ-034 Locked-stage explanation | #5 test 12: locked branch renders explanation naming the predecessor (`stageLabel(predecessor)` + "Approve … to unlock this stage") and states no run/approve is available; controls gated by `!isLocked` (≥3 gates asserted); rail renders no Approve for locked rows. Server-side refusal: 409 tests in #2. Browser-level walkthrough unexecuted (G-041-2). | 🟡 (static + API verified) |
+| REQ-035 Shared-editor stage differentiation | #2: `test_get_stages_returns_agent_binding_fields` asserts `structural_review` modes/default `continuity`, `editorial_passes` modes `[line_copy, continuity]` default `line_copy`; #5 test 8 asserts the panel consumes the served modes/`default_mode` (preselect, iterate) with no local mode table. Routing of major line-copy issues → read-only findings + guidance copy at `ReviewPanel.tsx:241–244` (inspection). "Manual editorial review of one run per mode" is **unexecuted** (no live provider) — gap G-041-4. | 🟡 (mapping verified; manual eval unexecuted) |
+| REQ-036 Reachability invariant | Backend #2: mapping/invariant tests above. Frontend #5 tests 5–7 + grep: **all 6 `agent_id`s** (`brief_coach`, `world_and_cast_builder`, `story_architect`, `drafting_partner`, `story_editor`, `publication_readiness_advisor`) appear as run/renderer targets in `frontend/lib/api.ts` (`AGENT_RESULT_RENDERERS:883–893`) and `StageAgentPanel.tsx` `ResultRegion` cases (595–606), plus tolerant generic fallback (test 20); dispatch `getattr(tasks, agent_id)` supports all 6 (`test_all_agents_reachable` passes). Invariants (a)(b) asserted after every transition (#2 pipeline tests). The full E2E "start every agent and receive a candidate" through a live stack is **unexecuted** (G-041-2/G-041-4); the requirement's own static-UI-check criterion is met. | 🟡 (static + service/API verified; live E2E unexecuted) |
+
+## 7.3 Defects
+
+**None.** No mandatory check failed; no requirement is contradicted by observed behaviour. The `docs/REQUIREMENTS.md` §10 traceability row and `ARCHITECTURE.md` §4.4 verification plan items that are covered by deterministic tests are all green.
+
+## 7.4 Recorded gaps / unexecuted checks (carried into §5-style tracking)
+
+- **G-041-1 (Low):** No automated assertion that novel creation + first GET produce **zero** `AgentRun`/queue jobs (REQ-030 second clause). Currently guaranteed by inspection; add an API test counting `AgentRun` rows post-create.
+- **G-041-2 (Medium):** No browser/E2E tier — REQ-031 runtime negative test (load/navigate/approve ⇒ no run) and REQ-034/REQ-036 live walkthroughs remain unexecuted (same infrastructure gap as §5.2 from T-024).
+- **G-041-3 (Medium):** REQ-033 byte-identity test per agent (source artifact unchanged across a completed run; acceptance is the only mutation) not implemented; candidate-only behaviour verified structurally.
+- **G-041-4 (Medium):** Per-mode manual/AI eval review of `story_editor` continuity/developmental/line_copy output quality not performed (no live provider in the test environment).
+- Harness record note: T-041's `requirementIds` omit **REQ-033** while the assignment brief covers REQ-029..036; REQ-033 was assessed on the documented criteria (above) and flagged to the orchestrator for record consistency.
+- Test-count baseline changed vs §2: backend 84 → **105** (+21 wiring tests), frontend 12 → **29** (+17 static/binding tests). `MODULE_TYPELESS_PACKAGE_JSON` warnings persist (perf-only, pre-existing).
+
+**T-041 acceptance criteria:** (1) backend 105 + frontend tsc/lint/test/build green — ✅ #1–#6; (2) state machine + mapping + 409 guard + reachability verified — ✅ #2/#5; (3) all 6 agents have a UI path (grep/source check) — ✅ §7.2 REQ-036 row; (4) TEST_PLAN updated — ✅ this section. **Overall verdict: PASS**, subject to the honestly-recorded unexecuted items G-041-1…4 above.

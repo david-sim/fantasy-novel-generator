@@ -2,8 +2,6 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createServerSupabaseClient } from "@/lib/supabaseServer";
 import { getNovel } from "@/lib/api";
-import DraftingPanel from "./DraftingPanel";
-import ReviewPanel from "./ReviewPanel";
 import ExportButtons from "./ExportButtons";
 import StageRail from "./StageRail";
 
@@ -45,10 +43,6 @@ export default async function NovelDetailPage({ params }: { params: { id: string
       </div>
 
       <StageRail novelId={novel.id} />
-
-      <DraftingPanel novelId={novel.id} />
-
-      <ReviewPanel novelId={novel.id} />
 
       <section className="rounded border border-gray-200 p-4">
         <h2 className="mb-2 text-lg font-semibold">Export</h2>

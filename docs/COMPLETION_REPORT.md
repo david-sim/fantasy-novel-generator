@@ -56,3 +56,23 @@ All changes are **uncommitted** in the working tree on `main` (mixed ownership a
 ---
 
 **Release recommendation:** the application is functionally complete for a validation-grade first release. The two High security findings are closed; remaining items are Medium/Low or deferred (E2E, live-provider verification, env documentation) and do not block a validation deployment, but should be scheduled before any public/production launch.
+
+---
+
+## 6. Live deployment & hardening (2026-12-27)
+
+**Status:** Deployed and hardened. Revised codebase is LIVE on Render; Supabase schema migrated and RLS enforced.
+
+### Deployed
+- Pushed `origin/main` → `4eaa125` (includes `5a01d14` + config commit; release gate A-5).
+- Render auto-deploy: `novelengine-api` and `novelengine-worker` both `live` on `4eaa125`; `/health` → `{"status":"ok"}`.
+- `AGENT_ALLOWANCE_CREDITS=1000` set on both live services (and in `render.yaml` + `.env.example`).
+
+### Supabase (`novelengine-prod`) hardening
+- Deploy ran `init_db.py`, creating 7 new tables: `series`, `artifact`, `artifact_version`, `workflow_stage`, `approval_event`, `usage_ledger_entry`, `agent_run`.
+- Migration applied: `novel.series_id` + `fk_novel_series_id`; dropped retired `agent_log` + `generation_job` (preserved in `_backup_agent_log` / `_backup_generation_job`).
+- **RLS enabled on all 12 tables** with owner-scoped policies (8 `FOR ALL`, 2 deep-derived `FOR ALL`, 2 `SELECT`-only). Backend service-role access unaffected (BYPASSRLS).
+
+### Open follow-ups (non-blocking)
+- `_backup_agent_log` / `_backup_generation_job` have no RLS (retired data) — drop after confirming they are not needed.
+- `SUPABASE_JWT_SECRET` is declared in `render.yaml` but not set on the live services — confirm whether it is still required.

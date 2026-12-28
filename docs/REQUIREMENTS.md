@@ -1,10 +1,10 @@
 # Fantasy Novel Writing Studio — Product Requirements
 
 **Status:** Draft for architecture
-**Version:** 0.1
-**Date:** 2026-12-26
+**Version:** 0.2
+**Date:** 2026-12-28
 **Product name:** Fantasy Novel Writing Studio (working title)
-**Readiness:** **CONDITIONAL** — suitable for architecture decomposition with the assumptions below; provider contract, pricing limits, target market, and service-level targets require confirmation before production launch.
+**Readiness:** **CONDITIONAL** — suitable for architecture decomposition with the assumptions below; provider contract, pricing limits, target market, and service-level targets require confirmation before production launch. The Story Studio stage→agent wiring amendment (§4.1–§4.2, REQ-029–REQ-036, task T-036) is complete and testable; the remaining conditional items are unchanged (§9).
 
 ## 1. Purpose
 
@@ -82,6 +82,36 @@ Each stage and artifact should distinguish:
 
 The stage rail allows navigation back at all times. A change to an approved upstream artifact creates a new version and marks dependent downstream artifacts **Needs review**. It must not silently overwrite them. “Accept candidate” and “Approve stage” are separate decisions: accepting an output does not automatically approve the entire stage.
 
+### 4.1 Stage → agent mapping (author-confirmed)
+
+Every stage must present the agent action(s) that belong to it. An agent is identified by its `prompts.json` agent id; a *mode* is the `mode_prompts` key used for agents that define one (`drafting_partner`, `story_editor`). Stage identifiers are the `STAGE_TYPES` values in `backend/app/services/workflow.py`, in pipeline order.
+
+| # | Stage (`stage_type`) | Agent (`agent_id`) | Mode(s) offered | Notes |
+|---|---|---|---|---|
+| 1 | `creative_brief` | `brief_coach` | — (single pass) | Clarify / enhance the brief; candidate only (REQ-005, REQ-029). |
+| 2 | `world_and_cast` | `world_and_cast_builder` | — | Proposes provisional canon records; approval creates canon (REQ-029). |
+| 3 | `story_design` | `story_architect` | — | Proposes series direction, outline, chapter grid (REQ-029). |
+| 4 | `draft` | `drafting_partner` | `brainstorm`, `continue`, `draft`, `rewrite` | Already wired; remains the only agent at this stage (REQ-013, REQ-029). |
+| 5 | `structural_review` | `story_editor` | `continuity`, `developmental` | First of two stages sharing `story_editor`; see §4.2 note. |
+| 6 | `editorial_passes` | `story_editor` | `line_copy` (primary); `continuity` check permitted | Second stage sharing `story_editor`; line/copy is the constitutive pass here. |
+| 7 | `publication_preparation` | `publication_readiness_advisor` | — | Route checklists (traditional / independent); requires REQ-018 checklists. |
+| 8 | `final_checks` | — (author-only gate) | — | No agent runs here; the author records the final review (REQ-020). **Deliberate exception** to "every stage has an agent" — see REQ-029. |
+
+Coverage check: all 6 agents appear at least once (`brief_coach`, `world_and_cast_builder`, `story_architect`, `drafting_partner`, `story_editor`, `publication_readiness_advisor`); `story_editor` is the only agent bound to two stages, differentiated by mode; `final_checks` is the only stage with no agent. The agent-runs API (`POST /api/novels/{id}/agent-runs` accepting any `agent_id`, worker dispatch via `getattr(tasks, agent_id)`) already supports this mapping — the requirement is on UI reachability and stage state, not new backend capability.
+
+### 4.2 Stage state machine (author-confirmed rules)
+
+Normative rules for creating and advancing stages. "Locked" may only mean *a later stage whose predecessor is not yet approved*; it must never describe the first stage of a new novel.
+
+1. **Creation — first stage starts in progress.** When a novel is created, all 8 stages are created in pipeline order; stage order 1 (`creative_brief`) is created with status **`in_progress`**, and stages 2–8 are created **`locked`**. Exactly one stage is `in_progress` at creation. No LLM/agent call is made during creation ("manual start").
+2. **Manual agent start.** An agent run for a stage is started only by the author's explicit *Start/Ask* action in that stage's UI, which submits the stage's mapped agent (and chosen mode, where applicable) via the agent-runs API. A run must never be triggered automatically by page load, by novel creation, or by an approval of another stage.
+3. **Candidate, never a mutation.** A completed run produces an AI candidate (or, for `story_editor`, findings/suggestions). Nothing in the manuscript, canon, brief, or plan is changed until the author explicitly accepts/inserts it (REQ-008). Accepting a candidate does **not** approve the stage.
+4. **Approval advances exactly one step.** Approving the current stage (only valid from `in_progress` or `needs_review`) marks it **`approved`** (recording the approved version when the stage has one) and promotes the immediately following stage from `locked` to `in_progress`. Approving the final stage (`final_checks`) leaves no successor to promote and completes the pipeline.
+5. **Backward navigation is always open.** Approved and earlier stages remain navigable/editable at any time (REQ-007); editing an approved stage creates a new version and marks dependents `needs_review` (§4, REQ-027). Re-approving an upstream stage must not silently rewrite downstream artifacts.
+6. **Locked stages explain themselves.** A `locked` stage cannot be run or approved; selecting it shows why it is locked (e.g. "Approve Creative Brief to unlock this stage") rather than a blank or broken panel. The current `in_progress` stage is always approvable — the rail must never reach a state where no stage is approvable while the pipeline is unfinished.
+
+Invariants that must hold at all times (checked by REQ-036): (a) exactly one stage is `in_progress` until all 8 are approved; (b) a stage is `locked` only if its predecessor is not `approved`; (c) every agent in §4.1 is reachable from its stage's UI; (d) no agent run exists that was not explicitly started by the author.
+
 ## 5. Functional requirements
 
 Each requirement includes an acceptance criterion and verification method. Priorities: **P0** = required for first release; **P1** = desired for first release if feasible; **P2** = future consideration.
@@ -115,6 +145,14 @@ Each requirement includes an acceptance criterion and verification method. Prior
 | REQ-026 | P0 / P | Agent runs shall retain task/status/usage/context-version metadata and concise activity summaries without exposing private model reasoning. | Run detail shows selected context references, result status, and usage; tests/log review confirm chain-of-thought or hidden reasoning fields are not returned or logged. |
 | REQ-027 | P1 / P | The application should warn when an upstream edit makes a dependent approved artifact potentially stale. | Edit an upstream canon item; the system marks linked downstream artifacts “Needs review” and explains the dependency without rewriting them. Dependency tests. |
 | REQ-028 | P0 / P | Each agent shall be equipped with a defined, allowlisted set of skills/tools supporting its goal and output, and shall not be able to invoke unapproved tools. | Per-agent skill manifests exist; tests verify each agent can only call its declared skills/tools and that story content cannot grant or invoke tools. |
+| REQ-029 | P0 / U | **Stage → agent mapping.** Every stage in §4.1 shall offer its mapped agent action from that stage's UI: `creative_brief`→`brief_coach`; `world_and_cast`→`world_and_cast_builder`; `story_design`→`story_architect`; `draft`→`drafting_partner` (modes `brainstorm`/`continue`/`draft`/`rewrite`); `structural_review`→`story_editor` modes `continuity`/`developmental`; `editorial_passes`→`story_editor` mode `line_copy` (with `continuity` check permitted); `publication_preparation`→`publication_readiness_advisor`; `final_checks`→no agent (author-only gate per REQ-020). | UI walkthrough from a fresh novel: for each of stages 1–7 the mapped agent's action control is present and submitting it creates an agent run with the correct `agent_id` (and `mode` where applicable), verified by API/test capture of the run request. Automated coverage test asserts the mapping table in §4.1 matches the UI's stage→agent binding. |
+| REQ-030 | P0 / U | **Manual start on creation.** Creating a novel shall set stage 1 (`creative_brief`) to `in_progress` (not `locked`), stages 2–8 to `locked`, and shall make **no** LLM/agent call. | Unit/API test: create a novel, assert stage statuses are `[in_progress, locked ×7]` in pipeline order and zero agent runs/jobs were enqueued by creation. |
+| REQ-031 | P0 / U | **Author-triggered runs.** An agent run shall be started only by the author's explicit Start/Ask action in the owning stage's UI. Page load, novel creation, approving another stage, and navigating the rail shall never start a run automatically. | UI/API tests: load the novel page, navigate stages, and approve a stage with no run control pressed; assert no new agent run exists. Pressing Start creates exactly one run for the mapped agent/mode. |
+| REQ-032 | P0 / U | **Approval advances the pipeline.** `Approve` shall be available (from the rail and the stage panel) for every stage in `in_progress` or `needs_review`; approving marks the stage `approved` and promotes the next `locked` stage to `in_progress`. Approving `final_checks` completes the pipeline with no successor. The pipeline shall never reach a state with no approvable stage before completion. | Workflow-state tests: drive a novel through all 8 approvals in order, asserting after each approval the approved stage is `approved`, the next stage is `in_progress`, all later stages remain `locked`, and at every step exactly one stage is approvable. Negative test: approving a `locked` stage is refused/blocked. |
+| REQ-033 | P0 / U | **Candidate-only output.** Every agent run reachable from the Story Studio shall return a candidate (or findings/suggestions for `story_editor`) and shall not mutate the manuscript, canon, brief, or plan until the author explicitly accepts/inserts it. Accepting a candidate shall not approve the stage (REQ-008, REQ-015). | For each agent in §4.1: run it, assert the source artifact is byte-identical before and after the run, then accept/insert and assert only that explicit action changes it. Assert stage status is unchanged by run completion and by candidate acceptance. |
+| REQ-034 | P0 / U, H | **Locked-stage explanation.** Selecting a `locked` stage shall explain what unlocks it (the predecessor stage that must be approved) and shall not offer a run or approve action for that stage. | UI test: with stage 1 `in_progress`, select stage 2+ and assert the lock explanation naming the required predecessor approval is shown and no Start/Approve control for the locked stage is enabled. |
+| REQ-035 | P0 / U | **Shared-editor stage differentiation.** `structural_review` and `editorial_passes` shall both use `story_editor` but offer stage-appropriate modes: structural review defaults to `continuity`/`developmental`; editorial passes defaults to `line_copy` (a `continuity` re-check remains permitted). A major issue found in `line_copy` work shall route the author back to structural review rather than being auto-fixed (REQ-015). | UI tests: open each stage and assert the offered modes and default mode match §4.1; run each mode and assert findings carry type/priority/evidence and no manuscript change occurs. Manual editorial review of one run per mode. |
+| REQ-036 | P0 / U | **Reachability invariant / no unreachable agent.** At any point in the pipeline, every agent in §4.1 shall be reachable from its stage's UI once that stage is unlocked; the four agents `brief_coach`, `world_and_cast_builder`, `story_architect`, `publication_readiness_advisor` shall have a UI path (today they are API-only). The invariants in §4.2 (exactly one `in_progress` until completion; `locked` only when predecessor unapproved) shall hold after every transition. | End-to-end test: from a fresh novel, approve through all 8 stages, and at each unlocked stage start its mapped agent and receive a candidate/findings; assert all 6 agents were exercised. Static UI check (grep/source test) asserts each `agent_id` in §4.1 appears as a run target in the novel detail UI. State-machine property test over random approve/edit sequences asserts the invariants. |
 
 ## 6. Non-functional requirements
 
@@ -214,5 +252,13 @@ These statements are time-sensitive and are not a substitute for provider contra
 | Review and prepare a manuscript | REQ-015, REQ-017–REQ-020 | Design §§3–4 | Editorial evaluation, route checklist, DOCX/PDF validation |
 | Operate AI agents with cost/privacy controls | REQ-017, REQ-021–REQ-024, REQ-026, REQ-028; NFR-003–NFR-008, NFR-011 | Design §§4, 6–8 | Agent evals, usage/cost tests, provider/endpoint review, prompt-injection tests |
 | Support a subscription business | REQ-021–REQ-022 | Design §§5, 8 | Billing entitlement and ledger tests; plan economics approval |
+| Story Studio stage→agent wiring (T-036) | REQ-005, REQ-006, REQ-008, REQ-013, REQ-015, REQ-017–REQ-020, REQ-029–REQ-036 | Design §§2–4 (esp. §4.1 roster, §4.2 `story_editor`); Architecture §4 | Workflow-state tests, UI reachability/coverage test, manual-start and locked-stage UI checks (REQ-029–REQ-036 criteria) |
 
 No requirement is marked implemented or verified by this document. Test cases and QA results are to be linked after implementation.
+
+## 11. Change history
+
+| Version | Date | Change |
+|---|---|---|
+| 0.1 | 2026-12-26 | Initial draft for architecture planning. |
+| 0.2 | 2026-12-28 | Story Studio wiring amendment (task T-036, orchestrator-verified defects and user-confirmed decisions): added §4.1 stage→agent mapping for all 8 stages / 6 agents, §4.2 stage state machine (manual start; first stage `in_progress` on creation; approval unlocks the next stage), and REQ-029–REQ-036 with acceptance criteria. No existing requirement was removed or renumbered; REQ-028 restored verbatim. Readiness remains CONDITIONAL for the unrelated open decisions in §9. |

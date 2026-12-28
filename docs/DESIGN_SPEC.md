@@ -1,11 +1,13 @@
 # Fantasy Novel Writing Studio — Design Specification
 
 **Status:** Draft for architecture
-**Version:** 0.1
-**Date:** 2026-12-26
+**Version:** 0.2
+**Date:** 2026-12-28
 **Product name:** Fantasy Novel Writing Studio (working title)
 **Related requirements:** [`REQUIREMENTS.md`](REQUIREMENTS.md), [`ARCHITECTURE.md`](ARCHITECTURE.md), [`../backend/app/agents/prompts.json`](../backend/app/agents/prompts.json)
 **Readiness:** **CONDITIONAL** — the product flow and conceptual design are suitable for architecture planning. Provider/retention, subscription economics, market, and operational targets remain architecture and launch decisions.
+
+> **Change (v0.2):** added §3.10 (Story Studio stage panel: stage-driven agent panel, per-agent candidate/findings rendering, locked-stage explanation, generalization of `DraftingPanel`/`ReviewPanel`), §4.5 (stage→agent mapping and stage state machine for REQ-029–REQ-036), UI-ADRs in §10, and a Story Studio UI verification checklist in §12.1.
 
 ## 1. Product vision and design principles
 
@@ -38,10 +40,10 @@ The Story Studio shell contains:
 - **Header:** story/series title, selected book, saved state, version selector, and AI usage indicator.
 - **Left rail:** eight stages, status for each, and book/series navigation.
 - **Main canvas:** stage artifact editor, outline or manuscript.
-- **Context/agent panel:** available agent actions, inputs to be used, current run status, and resulting candidate.
+- **Context/agent panel (stage-driven):** the agent action(s) mapped to the selected stage, the run inputs to be used, current run status, and the resulting candidate/findings. The panel is driven by the stage→agent mapping served from `GET /api/novels/{id}/stages` (see §3.10), never by a hardcoded stage→agent table.
 - **History panel/drawer:** versions, approvals, changes, and dependency warnings.
 
-The left rail remains available when editing. An incomplete later stage is visibly locked until the previous stage has an author approval; clicking it explains what remains. Earlier stages are always navigable.
+The left rail remains available when editing. Selecting a `locked` stage explains what remains — naming the predecessor stage that must be approved — and offers no run or approve control for it (REQ-034). Earlier stages are always navigable; the `final_checks` stage is an author-only gate with no agent action (REQ-020, REQ-029).
 
 ## 3. Primary screens and interactions
 
@@ -119,6 +121,38 @@ Offer DOCX and PDF from the selected manuscript version. The first release shoul
 
 Export should be repeatable from a chosen version; an export record stores format, source version, created time, and file reference.
 
+### 3.10 Story Studio stage panel (stage → agent wiring)
+
+The Story Studio's main canvas is stage-driven: selecting a stage in the rail renders that stage's artifact editor plus a **stage agent panel** bound to the stage's mapped agent. The binding is not hardcoded in the UI — it is read from `GET /api/novels/{id}/stages` (each stage object carries `agent_id`, `modes`, `default_mode`, `label`; see Architecture §4.2). One `StageAgentPanel` component covers stages 1–7; `final_checks` renders an author-only record form with no agent control.
+
+**Panel anatomy (per stage).**
+
+1. **Header** — stage `label` and a status badge (Locked / In progress / Needs review / Approved) with a text label, never color alone.
+2. **Locked explanation** — when the selected stage is `locked`, replace the controls with an explanation naming the prerequisite: "Approve {predecessor label} to unlock this stage." No Start/Ask and no Approve control is rendered or enabled (REQ-034).
+3. **Agent controls** (stages 1–7, when not `locked`):
+   - **Start/Ask** — a single primary action ("Ask {agent name}", e.g. "Ask Brief Coach", "Ask Story Editor"). The label derives from the served mapping; the mapped `agent_id` and chosen `mode` (below) are what the panel submits to `POST /api/novels/{id}/agent-runs`.
+   - **Mode selector** — only when `modes` is non-empty (`draft`, `structural_review`, `editorial_passes`), preselected to `default_mode`. For `editorial_passes` the order is `line_copy`, then `continuity`; for `structural_review` it is `continuity`, `developmental`; for `draft` it is `brainstorm`, `continue`, `draft`, `rewrite` (REQ-035).
+   - **Instruction** textarea, and a **Selected text** textarea where the agent accepts a passage (Drafting Partner, Story Editor). Start/Ask is disabled until an instruction is present.
+   - **Approve** — a secondary, visually distinct control available from the rail and the panel whenever the stage status is `in_progress` or `needs_review`. Accepting a candidate never approves the stage (REQ-008, REQ-033). For a `locked` stage no Approve is offered.
+4. **Result region** — renders the run's candidate/findings according to the agent's output shape (§4.4). Each agent has a dedicated renderer keyed by `agent_id`:
+   - `brief_coach` — clarifying questions, an enhanced-brief candidate with a field-level change summary, and assumptions. Offer Accept / Discard for the enhanced brief; the author's original remains unchanged until explicitly replaced (REQ-005).
+   - `world_and_cast_builder` — proposed records (type, name, content, suggested status, confidence, open questions), proposed relationship changes, and warnings. Each proposal is provisional and must be approved to become canon (REQ-029).
+   - `story_architect` — series direction, book question/ending, outline and chapter grid (per-chapter POV/tense/word target), optional scene cards, risks, assumptions, open questions.
+   - `drafting_partner` — candidate prose options (word count, POV/tense/length check, notes, flags) with Insert / Discard per candidate. This is the existing `DraftingPanel` behavior, preserved.
+   - `story_editor` — issue cards (continuity/developmental/line-copy/prose-consistency) with severity/priority, evidence, affected artifacts, and suggested change, plus queries/strengths/unverifiable. This is the existing `ReviewPanel` behavior, preserved; the offered modes and default follow the stage (`structural_review` vs `editorial_passes`).
+   - `publication_readiness_advisor` — route-specific checklist with item status, missing materials, and warnings; no publication/legal claims.
+5. **Run status strip** — queued / running / succeeded / failed with a live region; a busy state disables the controls and shows a spinner/progress note. A long review run shows the "still reading" message already used by `ReviewPanel`.
+
+**How the four currently-unwired agents surface.** `brief_coach`, `world_and_cast_builder`, `story_architect`, and `publication_readiness_advisor` become first-class panels at their mapped stages (§4.5) with the renderers above, so each of the six agents has a reachable UI path (REQ-036). The `draft` and review stages keep the existing `DraftingPanel` and `ReviewPanel` behavior, generalized into the single `StageAgentPanel` (below).
+
+**Generalizing DraftingPanel / ReviewPanel.** Extract the shared shell (instruction, mode, selected text, submit + poll, status strip, empty/error states) into `StageAgentPanel`, and keep the existing rendering as per-agent "result renderers": the drafting candidate renderer (`normalizeDraftingOptions`) and the story-editor findings renderer (`normalizeStoryEditorFindings`) become modules consumed by the generic panel. This removes the hardcoded `AGENT_ID = "drafting_partner"` / `"story_editor"` constants and the hardcoded mode lists, which instead come from the served mapping (Architecture §4.2).
+
+**States (all controls).** `default`, `hover`, `focus` (visible 2px outline via `focus-visible`), `active`, `disabled` (opacity + `disabled`/`aria-disabled`, never actionable), `loading` (skeleton/spinner + "Reading…"/"Drafting…" text), `empty` (no run yet — a short hint like "Ask {agent} to get started"), `error` (`role="alert"` with the safe error message), and `partial` (candidate/findings present with dismissed items; a "Restore dismissed" affordance like `ReviewPanel`).
+
+**Accessibility.** Conform to WCAG 2.2 AA (NFR-009): status changes announced via `aria-live="polite"`; errors via `role="alert"`; the rail marker is a numbered/check step with a text badge (state never conveyed by color alone); keyboard-only operation through the whole Start/Ask → review → Approve flow; focus returns to the trigger after approve/run submission; respect `prefers-reduced-motion` by disabling spinner animation; all controls have accessible names (e.g. "Approve {stage}", "Ask {agent} {mode}").
+
+**Candidate-only semantics.** Every agent run returns a candidate (or findings) and mutates nothing (REQ-033). "Accept/Insert" is a separate decision from "Approve stage"; accepting a candidate never changes the stage status. The panel always labels candidates as unapplied until an explicit author action.
+
 ## 4. Workflow and agent design
 
 ### 4.1 Stage transition model
@@ -172,6 +206,32 @@ Each run provides:
 - Safe, user-understandable error information.
 
 Do not expose or persist hidden model reasoning. Store concise activity summaries only. Provider outputs are untrusted input: validate structured output, escape rendered text, and do not execute arbitrary model-generated commands.
+
+### 4.5 Stage → agent mapping and stage state machine (REQ-029–REQ-036)
+
+The author-confirmed mapping (§4.1 in `REQUIREMENTS.md`) is realized as a single backend constant served through the stages endpoint (Architecture §4.2). At the design level the contract is:
+
+| # | Stage (`stage_type`) | Agent (`agent_id`) | Modes offered (in order) | Default |
+|---|---|---|---|---|
+| 1 | `creative_brief` | `brief_coach` | — | — |
+| 2 | `world_and_cast` | `world_and_cast_builder` | — | — |
+| 3 | `story_design` | `story_architect` | — | — |
+| 4 | `draft` | `drafting_partner` | brainstorm, continue, draft, rewrite | continue |
+| 5 | `structural_review` | `story_editor` | continuity, developmental | continuity |
+| 6 | `editorial_passes` | `story_editor` | line_copy, continuity | line_copy |
+| 7 | `publication_preparation` | `publication_readiness_advisor` | — | — |
+| 8 | `final_checks` | — (author-only gate) | — | — |
+
+Stage state machine (author-confirmed, §4.2 of `REQUIREMENTS.md`):
+
+- **Create** — all 8 stages in pipeline order; stage 1 `in_progress`, stages 2–8 `locked`; no LLM call (REQ-030).
+- **Manual start** — a run begins only via the author's explicit Start/Ask in the owning stage; never on page load, creation, or approval (REQ-031).
+- **Candidate only** — a completed run produces a candidate/findings; nothing changes until the author accepts/inserts; accepting does not approve (REQ-033).
+- **Approve advances one step** — valid from `in_progress`/`needs_review`; marks `approved` and promotes the next `locked` stage to `in_progress`; `final_checks` completes the pipeline. Approving a `locked` stage is refused (REQ-032).
+- **Backward navigation** — always open; editing an approved stage versions it and marks dependents `needs_review` (REQ-027).
+- **Locked explains itself** — a `locked` stage names its prerequisite and offers no run/approve (REQ-034).
+
+Invariants (checked after every transition, REQ-036): exactly one `in_progress` until completion; `locked` only when the predecessor is unapproved; every agent reachable; no run exists that was not explicitly started by the author.
 
 ## 5. Conceptual data model
 
@@ -337,6 +397,14 @@ Plan prices, credit amounts, rollover, trial, tax, currency, cancellation, and g
 | ADR-007 | Subscription plus bounded AI allowance is the preferred business model; exact price/caps await usage evidence. | Supports cost recovery without surprise overages or BYOK burden. |
 | ADR-008 | Use the current repo’s Next.js/FastAPI/Postgres/pgvector/Redis pattern as a candidate baseline, not a binding vendor commitment. | Limits unnecessary redesign while allowing provider, privacy, and scale review. |
 
+### UI-ADRs (Story Studio stage panel)
+
+| UI-ADR | Decision | Rationale / consequence |
+|---|---|---|
+| UI-ADR-1 | The stage panel binds agents from the served stages mapping (`GET /novels/{id}/stages`), not a hardcoded frontend table. | One source of truth; the REQ-029 coverage test asserts a single table; adding/reordering agents is a backend change only. |
+| UI-ADR-2 | `DraftingPanel` and `ReviewPanel` are generalized into a single `StageAgentPanel` with per-agent result renderers. | Removes hardcoded `agent_id`/mode constants; the four unwired agents reuse the same shell instead of four bespoke panels. |
+| UI-ADR-3 | "Accept/Insert candidate" and "Approve stage" are separate, visually distinct controls. | Prevents accidental stage approval and preserves candidate-only semantics (REQ-008, REQ-033). |
+
 ## 11. Delivery sequencing
 
 1. **Product/contract foundation:** confirm provider terms, endpoint retention, target launch market, deletion policy, payment approach, and measurable service targets.
@@ -358,9 +426,21 @@ Plan prices, credit amounts, rollover, trial, tax, currency, cancellation, and g
 | REQ-018–REQ-019 | §§3.8–3.9 |
 | REQ-021–REQ-022, NFR-007 | §§6, 9 |
 | REQ-023–REQ-024, NFR-003–NFR-004 | §§6, 8 |
+| REQ-029–REQ-036 (Story Studio stage→agent wiring) | §§2.2, 3.10, 4.5 |
 | NFR-009–NFR-010, NFR-012–NFR-013 | Requirements §6; targets require approval |
 
 Implementation tasks, source files, test case IDs, and QA evidence are intentionally not assigned yet; those belong to the approved architecture and delivery plan.
+
+### 12.1 Story Studio UI verification checklist (REQ-029–REQ-036)
+
+- [ ] Fresh novel: the rail shows `creative_brief` in progress, stages 2–8 locked, and no agent run was created (REQ-030).
+- [ ] Each of stages 1–7 renders its mapped agent's Start/Ask control with the correct `agent_id` and, where applicable, the correct mode set + default (REQ-029, REQ-035).
+- [ ] Submitting Start/Ask creates exactly one run for the mapped agent/mode; page load, navigation, and approval create none (REQ-031).
+- [ ] Completed runs render a candidate/findings per the agent's output shape and mutate no source artifact until accept/insert; accept/insert does not change stage status (REQ-033).
+- [ ] Approve is available from rail and panel for `in_progress`/`needs_review`; approving promotes the next stage; approving a `locked` stage is refused with an explanation (REQ-032).
+- [ ] Selecting a `locked` stage shows the named-prerequisite explanation and no run/approve control (REQ-034).
+- [ ] All six agents are exercised end-to-end across stages 1–7; a source/grep check finds no `agent_id` literal in the UI beyond the served mapping (REQ-036).
+- [ ] Keyboard-only and screen-reader pass through Start/Ask → review → Approve; status/error announcements are live; contrast and reduced-motion rules hold (NFR-009).
 
 ## 13. References
 

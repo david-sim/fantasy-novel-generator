@@ -1,65 +1,31 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { createClient } from "@/lib/supabaseClient";
+import { useMemo, useState } from "react";
 import {
-  createAgentRun,
-  getAgentRun,
+  modePresentation,
   normalizeStoryEditorFindings,
-  type AgentRunStatus,
   type StoryEditorFindings,
   type StoryEditorIssue,
   type StoryEditorSuggestion,
 } from "@/lib/api";
 
-const POLL_INTERVAL_MS = 2500;
-const AGENT_ID = "story_editor";
-
-/** Story Editor modes offered by the backend (prompts.json mode_prompts). */
-const MODES = [
-  {
-    value: "continuity",
-    label: "Continuity — timeline, facts and world rules",
-    short: "Continuity",
-    placeholder:
-      "e.g. Check whether the siege timeline and Mara's injury still agree with chapters 1-4…",
-  },
-  {
-    value: "developmental",
-    label: "Developmental — plot, pacing and character arcs",
-    short: "Developmental",
-    placeholder:
-      "e.g. Is the mid-book slump real? Where does Kal's arc lose momentum, and why…",
-  },
-  {
-    value: "line_copy",
-    label: "Line & copy edit — sentence-level suggestions",
-    short: "Line & copy",
-    placeholder: "e.g. Tighten repeated phrasing and flag POV slips in this passage…",
-  },
-] as const;
-
-type ReviewMode = (typeof MODES)[number]["value"];
-
-const STATUS_LABELS: Record<AgentRunStatus, string> = {
-  queued: "Queued",
-  running: "Reviewing…",
-  succeeded: "Complete",
-  failed: "Failed",
-};
-
-function modeShort(mode: ReviewMode | null): string {
-  return MODES.find((item) => item.value === mode)?.short ?? "Review";
-}
-
-async function getAccessToken(): Promise<string> {
-  const supabase = createClient();
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  if (!session) throw new Error("Not signed in.");
-  return session.access_token;
-}
+/**
+ * Story Editor findings renderer for the generic `StageAgentPanel`
+ * (DESIGN_SPEC §3.10, UI-ADR-2).
+ *
+ * The Review & Editorial shell (mode / instruction / selected text / submit +
+ * poll / status strip / approve) now lives in `StageAgentPanel`, driven by the
+ * stage→agent mapping served from `GET /api/novels/{id}/stages`, so the same
+ * renderer covers both `structural_review` and `editorial_passes` with the
+ * modes that stage offers (REQ-035). This module keeps the established
+ * findings behavior: issue cards, text-level suggestion rows, triage
+ * dismissal/restore, and queries/strengths/unverifiable notes.
+ *
+ * Writer-controlled: the panel only reports. There is no apply action — no
+ * finding, suggestion or style-sheet change reaches the manuscript, chapters
+ * or artifacts (REQ-033). A major story issue found during line editing is a
+ * finding to act on in Structural Review, never a silent fix (REQ-015).
+ */
 
 /** Neutral pill for severity / priority / category — always paired with text. */
 function LevelPill({ label }: { label: string }) {
@@ -179,43 +145,21 @@ function SuggestionRow({
   );
 }
 
-/**
- * Review & Editorial workbench: runs the Story Editor agent in one of three
- * modes via `POST /api/novels/{id}/agent-runs` + polling, then renders the
- * findings as reviewable issue cards and text-level suggestion rows.
- *
- * Writer-controlled: the panel only reports. There is no apply action — no
- * finding, suggestion or style-sheet change reaches the manuscript, chapters or
- * artifacts. Findings can be dismissed (and restored) purely for triage, and
- * the dismissal state lives only in this component.
- */
-export default function ReviewPanel({ novelId }: { novelId: number }) {
-  const [mode, setMode] = useState<ReviewMode>("continuity");
-  const [instruction, setInstruction] = useState("");
-  const [selectedText, setSelectedText] = useState("");
-  const [runStatus, setRunStatus] = useState<AgentRunStatus | null>(null);
-  const [run, setRun] = useState<{ id: string; mode: ReviewMode | null } | null>(null);
-  const [findings, setFindings] = useState<StoryEditorFindings | null>(null);
+export function StoryEditorResults({
+  runId,
+  mode,
+  result,
+}: {
+  runId: string;
+  mode: string | null;
+  result: Record<string, unknown> | null;
+}) {
+  const findings: StoryEditorFindings = useMemo(
+    () => normalizeStoryEditorFindings(runId, result),
+    [runId, result]
+  );
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-    };
-  }, []);
-
-  function stopPolling() {
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
-  }
-
-  const busy = submitting || runStatus === "queued" || runStatus === "running";
 
   function dismissItem(id: string, label: string) {
     setDismissed((prev) => {
@@ -231,298 +175,154 @@ export default function ReviewPanel({ novelId }: { novelId: number }) {
     setNotice("Restored all dismissed findings for this review.");
   }
 
-  async function pollOnce(runId: string, requestedMode: ReviewMode) {
-    try {
-      const token = await getAccessToken();
-      const polled = await getAgentRun(runId, token);
-      setRunStatus(polled.status);
-      if (polled.status === "succeeded") {
-        stopPolling();
-        const normalized = normalizeStoryEditorFindings(runId, polled.result);
-        setRun({ id: runId, mode: (polled.mode as ReviewMode) ?? requestedMode });
-        setFindings(normalized);
-        setDismissed(new Set());
-        setNotice(
-          normalized.total > 0
-            ? `Review complete: ${normalized.total} finding${
-                normalized.total === 1 ? "" : "s"
-              } to triage. Nothing has been applied to your manuscript.`
-            : "Review complete, but the editor reported no findings. Try another mode or a narrower instruction."
-        );
-      } else if (polled.status === "failed") {
-        stopPolling();
-        setFindings(null);
-        setRun({ id: runId, mode: (polled.mode as ReviewMode) ?? requestedMode });
-        setError(polled.error_message ?? "The review run failed.");
-      }
-    } catch (err) {
-      stopPolling();
-      setRunStatus(null);
-      setError(err instanceof Error ? err.message : "Failed to fetch agent run status.");
-    }
-  }
-
-  async function handleRunReview() {
-    setError(null);
-    setNotice(null);
-    setSubmitting(true);
-    try {
-      const token = await getAccessToken();
-      const created = await createAgentRun(
-        novelId,
-        {
-          agent_id: AGENT_ID,
-          instruction: instruction.trim(),
-          mode,
-          selected_text: selectedText.trim() ? selectedText : null,
-        },
-        token
-      );
-      setFindings(null);
-      setRun({ id: created.run_id, mode });
-      setDismissed(new Set());
-      setRunStatus(created.status === "running" ? "running" : "queued");
-      pollRef.current = setInterval(() => {
-        void pollOnce(created.run_id, mode);
-      }, POLL_INTERVAL_MS);
-    } catch (err) {
-      setRunStatus(null);
-      setError(err instanceof Error ? err.message : "Failed to start review run.");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
   const dismissIssue = (item: StoryEditorIssue) => dismissItem(item.id, item.title);
   const dismissSuggestion = (item: StoryEditorSuggestion) =>
     dismissItem(item.id, item.location ?? item.after ?? item.detail ?? "suggestion");
 
-  const visibleIssueGroups = (findings?.issueGroups ?? [])
+  const visibleIssueGroups = findings.issueGroups
     .map((group) => ({ ...group, items: group.items.filter((item) => !dismissed.has(item.id)) }))
     .filter((group) => group.items.length > 0);
-  const visibleSuggestionGroups = (findings?.suggestionGroups ?? [])
+  const visibleSuggestionGroups = findings.suggestionGroups
     .map((group) => ({ ...group, items: group.items.filter((item) => !dismissed.has(item.id)) }))
     .filter((group) => group.items.length > 0);
   const visibleCount =
     visibleIssueGroups.reduce((sum, group) => sum + group.items.length, 0) +
     visibleSuggestionGroups.reduce((sum, group) => sum + group.items.length, 0);
-  const dismissedCount = findings ? findings.total - visibleCount : 0;
+  const dismissedCount = findings.total - visibleCount;
 
-  const noteSections = findings
-    ? [
-        { heading: "Queries for you", items: findings.queries },
-        { heading: "Strengths", items: findings.strengths },
-        { heading: "Could not verify", items: findings.unverifiable },
-      ].filter((section) => section.items.length > 0)
-    : [];
+  const noteSections = [
+    { heading: "Queries for you", items: findings.queries },
+    { heading: "Strengths", items: findings.strengths },
+    { heading: "Could not verify", items: findings.unverifiable },
+  ].filter((section) => section.items.length > 0);
   const notesCount = noteSections.reduce((sum, section) => sum + section.items.length, 0);
 
-  const hasFindings = findings !== null && findings.total > 0;
-  const runLabel = run ? modeShort(run.mode) : "Review";
+  const runLabel = mode ? modePresentation(mode).short : "Review";
+  const hasFindings = findings.total > 0;
+
+  if (!hasFindings) {
+    return (
+      <div className="mt-4">
+        <p className="text-sm text-gray-500">
+          {runLabel} pass returned no findings
+          {notesCount > 0 ? " — see the notes below." : ". Try another mode or a narrower instruction."}
+        </p>
+        <NotesSection runId={runId} noteSections={noteSections} />
+      </div>
+    );
+  }
 
   return (
-    <section className="rounded border border-gray-200 p-4" aria-labelledby="review-heading">
-      <h2 id="review-heading" className="text-lg font-semibold">
-        Review &amp; Editorial
-      </h2>
-      <p className="mt-1 text-sm text-gray-500">
-        Ask the Story Editor for a continuity, developmental, or line &amp; copy pass. The editor
-        only reports: nothing is applied to your chapters, artifacts or manuscript — you dismiss
-        each finding once you have acted on it.
+    <div className="mt-4">
+      <div className="flex flex-wrap items-center gap-2 text-sm text-gray-600">
+        <h3 className="font-semibold text-gray-800">{runLabel} review</h3>
+        <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs">
+          Showing {visibleCount} of {findings.total}
+        </span>
+        {dismissedCount > 0 && (
+          <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs">
+            {dismissedCount} dismissed
+          </span>
+        )}
+        {dismissedCount > 0 && (
+          <button
+            type="button"
+            onClick={restoreAll}
+            className="rounded text-xs font-medium text-gray-500 underline-offset-2 hover:text-gray-800 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+          >
+            Restore dismissed
+          </button>
+        )}
+      </div>
+      <p aria-live="polite" className="contents">
+        {notice && <span className="mt-1 block text-sm text-gray-600">{notice}</span>}
       </p>
 
-      {/* Live announcements: run status changes, notices and errors. */}
-      <div aria-live="polite" className="contents">
-        {runStatus && (
-          <p className="mt-2 text-sm text-gray-600">
-            Run status: <span className="font-medium">{STATUS_LABELS[runStatus]}</span>
-            {busy && <span aria-hidden="true"> ⏳</span>}
-          </p>
-        )}
-        {notice && (
-          <p className="mt-2 rounded bg-green-50 px-3 py-2 text-sm text-green-800">{notice}</p>
-        )}
-        {error && (
-          <p role="alert" className="mt-2 rounded bg-red-50 px-3 py-2 text-sm text-red-700">
-            {error}
-          </p>
-        )}
-      </div>
+      <p className="mt-1 text-xs text-gray-500">
+        Findings are read-only. A major story issue raised during line &amp; copy work belongs to a
+        Structural Review pass — apply any change yourself in the Draft stage or your chapter text.
+      </p>
 
-      <div className="mt-3 space-y-3">
-        <div>
-          <label htmlFor="review-mode" className="block text-sm font-medium text-gray-700">
-            Review mode
-          </label>
-          <select
-            id="review-mode"
-            value={mode}
-            onChange={(event) => setMode(event.target.value as ReviewMode)}
-            disabled={busy}
-            className="mt-1 w-full rounded border border-gray-300 bg-white px-3 py-1.5 text-sm disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-          >
-            {MODES.map((item) => (
-              <option key={item.value} value={item.value}>
-                {item.label}
-              </option>
+      {visibleCount === 0 && (
+        <p className="mt-2 text-sm text-gray-500">
+          All {findings.total} findings are dismissed for this run. Nothing was applied to your
+          manuscript.
+        </p>
+      )}
+
+      {visibleIssueGroups.map((group) => (
+        <div key={group.heading} className="mt-4">
+          <h4 className="text-sm font-semibold text-gray-800">
+            {group.heading} ({group.items.length})
+          </h4>
+          <ul className="mt-2 space-y-3">
+            {group.items.map((item) => (
+              <IssueCard key={item.id} item={item} onDismiss={dismissIssue} />
             ))}
-          </select>
+          </ul>
         </div>
+      ))}
 
-        <div>
-          <label htmlFor="review-instruction" className="block text-sm font-medium text-gray-700">
-            What should the Story Editor check?
-          </label>
-          <textarea
-            id="review-instruction"
-            rows={3}
-            placeholder={MODES.find((item) => item.value === mode)?.placeholder}
-            value={instruction}
-            onChange={(event) => setInstruction(event.target.value)}
-            disabled={busy}
-            className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm leading-relaxed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-          />
-        </div>
-
-        <div>
-          <label htmlFor="review-selection" className="block text-sm font-medium text-gray-700">
-            Selected text{" "}
-            <span className="font-normal text-gray-500">
-              (optional — focus the review on this passage)
-            </span>
-          </label>
-          <textarea
-            id="review-selection"
-            rows={4}
-            placeholder="Paste the passage to review. Leave empty to review the whole novel."
-            value={selectedText}
-            onChange={(event) => setSelectedText(event.target.value)}
-            disabled={busy}
-            className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm leading-relaxed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-          />
-        </div>
-
-        <button
-          type="button"
-          onClick={() => void handleRunReview()}
-          disabled={busy || !instruction.trim()}
-          className="rounded bg-indigo-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
-        >
-          {busy ? "Reviewing…" : "Run review"}
-        </button>
-        {!instruction.trim() && !busy && (
-          <p className="text-xs text-gray-500">Write an instruction to enable the review run.</p>
-        )}
-      </div>
-
-      {busy && (
-        <p className="mt-4 rounded bg-gray-50 px-3 py-2 text-sm text-gray-600">
-          The Story Editor is reading your story. A full-novel pass can take a minute or two — this
-          panel updates on its own.
-        </p>
-      )}
-
-      {!busy && !findings && !error && !run && (
-        <p className="mt-4 text-sm text-gray-500">
-          No review yet. Pick a mode, describe what to check, and run the editor to see findings
-          here.
-        </p>
-      )}
-
-      {!busy && findings && !hasFindings && (
-        <p className="mt-4 text-sm text-gray-500">
-          {runLabel} review returned no findings
-          {notesCount > 0 ? " — see the notes below." : "."}
-        </p>
-      )}
-
-      {hasFindings && findings && (
-        <div className="mt-5 border-t border-gray-100 pt-4">
-          <div className="flex flex-wrap items-center gap-2 text-sm text-gray-600">
-            <h3 className="font-semibold text-gray-800">{runLabel} review</h3>
-            <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs">
-              Showing {visibleCount} of {findings.total}
-            </span>
-            {dismissedCount > 0 && (
-              <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs">
-                {dismissedCount} dismissed
-              </span>
-            )}
-            {dismissedCount > 0 && (
-              <button
-                type="button"
-                onClick={restoreAll}
-                className="rounded text-xs font-medium text-gray-500 underline-offset-2 hover:text-gray-800 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-              >
-                Restore dismissed
-              </button>
-            )}
-          </div>
-
-          <p className="mt-1 text-xs text-gray-500">
-            Findings are read-only. Apply any change yourself in the Drafting panel or your chapter
-            text.
-          </p>
-
-          {visibleCount === 0 && (
-            <p className="mt-2 text-sm text-gray-500">
-              All {findings.total} findings are dismissed for this run. Nothing was applied to your
-              manuscript.
-            </p>
-          )}
-
-          {visibleIssueGroups.map((group) => (
-            <div key={group.heading} className="mt-4">
-              <h4 className="text-sm font-semibold text-gray-800">
-                {group.heading} ({group.items.length})
-              </h4>
-              <ul className="mt-2 space-y-3">
-                {group.items.map((item) => (
-                  <IssueCard key={item.id} item={item} onDismiss={dismissIssue} />
-                ))}
-              </ul>
-            </div>
-          ))}
-
-          {visibleSuggestionGroups.map((group) => (
-            <div key={group.heading} className="mt-4">
-              <h4 className="text-sm font-semibold text-gray-800">
-                {group.heading} ({group.items.length})
-              </h4>
-              <ul className="mt-2 divide-y divide-gray-200 rounded border border-gray-200 bg-white">
-                {group.items.map((item) => (
-                  <SuggestionRow
-                    key={item.id}
-                    item={item}
-                    groupHeading={group.heading}
-                    onDismiss={dismissSuggestion}
-                  />
-                ))}
-              </ul>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {findings && notesCount > 0 && (
-        <div className="mt-5 border-t border-gray-100 pt-4">
-          <h3 className="text-sm font-semibold text-gray-800">Additional notes</h3>
-          <div className="mt-2 space-y-3">
-            {noteSections.map((section) => (
-              <div key={section.heading}>
-                <p className="text-xs font-medium uppercase tracking-wide text-gray-500">
-                  {section.heading}
-                </p>
-                <ul className="mt-1 list-disc space-y-1 pl-5 text-xs leading-relaxed text-gray-700">
-                  {section.items.map((note, index) => (
-                    <li key={`${run?.id ?? "run"}-${section.heading}-${index}`}>{note}</li>
-                  ))}
-                </ul>
-              </div>
+      {visibleSuggestionGroups.map((group) => (
+        <div key={group.heading} className="mt-4">
+          <h4 className="text-sm font-semibold text-gray-800">
+            {group.heading} ({group.items.length})
+          </h4>
+          <ul className="mt-2 divide-y divide-gray-200 rounded border border-gray-200 bg-white">
+            {group.items.map((item) => (
+              <SuggestionRow
+                key={item.id}
+                item={item}
+                groupHeading={group.heading}
+                onDismiss={dismissSuggestion}
+              />
             ))}
-          </div>
+          </ul>
         </div>
-      )}
-    </section>
+      ))}
+
+      <NotesSection runId={runId} noteSections={noteSections} />
+    </div>
   );
+}
+
+function NotesSection({
+  runId,
+  noteSections,
+}: {
+  runId: string;
+  noteSections: { heading: string; items: string[] }[];
+}) {
+  if (noteSections.length === 0) return null;
+  return (
+    <div className="mt-5 border-t border-gray-100 pt-4">
+      <h4 className="text-sm font-semibold text-gray-800">Additional notes</h4>
+      <div className="mt-2 space-y-3">
+        {noteSections.map((section) => (
+          <div key={section.heading}>
+            <p className="text-xs font-medium uppercase tracking-wide text-gray-500">
+              {section.heading}
+            </p>
+            <ul className="mt-1 list-disc space-y-1 pl-5 text-xs leading-relaxed text-gray-700">
+              {section.items.map((note, index) => (
+                <li key={`${runId}-${section.heading}-${index}`}>{note}</li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * @deprecated The standalone Review & Editorial workbench was generalized
+ * into `StageAgentPanel` (DESIGN_SPEC §3.10, UI-ADR-2). The novel page still
+ * mounts this component, so the default export remains as a no-op shim;
+ * Story Editor findings are rendered by `StoryEditorResults` inside the
+ * stage agent panel at whichever stages the mapping binds the agent to.
+ */
+export default function ReviewPanel(props: { novelId?: number }): null {
+  void props;
+  return null;
 }

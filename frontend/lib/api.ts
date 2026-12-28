@@ -341,7 +341,7 @@ function toEditorRecords(value: unknown): Record<string, unknown>[] {
 }
 
 /** First non-empty rendering among `keys` of a loosely-typed record. */
-function readEditorText(record: Record<string, unknown>, keys: readonly string[]): string | null {
+function readRecordText(record: Record<string, unknown>, keys: readonly string[]): string | null {
   for (const key of keys) {
     const value = stringifyRunMetadata(record[key]);
     if (value) return value;
@@ -367,18 +367,18 @@ function toEditorIssues(
   }
 ): StoryEditorIssue[] {
   return toEditorRecords(value).map((record, index) => {
-    const body = readEditorText(record, opts.bodyKeys);
-    const rawTitle = readEditorText(record, opts.titleKeys);
+    const body = readRecordText(record, opts.bodyKeys);
+    const rawTitle = readRecordText(record, opts.titleKeys);
     const title =
       rawTitle ?? (body ? editorExcerpt(body) : null) ?? opts.fallbackTitle(index + 1);
-    const level = readEditorText(record, opts.levelKeys);
+    const level = readRecordText(record, opts.levelKeys);
     return {
       id: `${runId}-${group}-${index}`,
       title,
       levelLabel: level ? `${opts.levelNoun}: ${level}` : null,
       body: body && body !== title ? body : null,
-      evidence: readEditorText(record, ["evidence", "proof", "citation", "example"]),
-      artifacts: readEditorText(record, [
+      evidence: readRecordText(record, ["evidence", "proof", "citation", "example"]),
+      artifacts: readRecordText(record, [
         "affected_artifacts",
         "artifacts",
         "affected",
@@ -386,7 +386,7 @@ function toEditorIssues(
         "location",
         "chapters",
       ]),
-      fix: readEditorText(record, [
+      fix: readRecordText(record, [
         "suggested_resolution",
         "suggested_approach",
         "recommendation",
@@ -412,11 +412,11 @@ function toEditorSuggestions(
   }
 ): StoryEditorSuggestion[] {
   return toEditorRecords(value).map((record, index) => {
-    const before = readEditorText(record, opts.beforeKeys);
-    const after = readEditorText(record, opts.afterKeys);
+    const before = readRecordText(record, opts.beforeKeys);
+    const after = readRecordText(record, opts.afterKeys);
     return {
       id: `${runId}-${group}-${index}`,
-      location: readEditorText(record, [
+      location: readRecordText(record, [
         "location",
         "where",
         "position",
@@ -428,18 +428,24 @@ function toEditorSuggestions(
       before,
       after,
       detail:
-        readEditorText(record, opts.detailKeys) ??
-        (before || after ? null : readEditorText(record, ["text", "description"])),
-      category: readEditorText(record, opts.categoryKeys),
+        readRecordText(record, opts.detailKeys) ??
+        (before || after ? null : readRecordText(record, ["text", "description"])),
+      category: readRecordText(record, opts.categoryKeys),
     };
   });
 }
 
-function toEditorNotes(value: unknown): string[] {
+/**
+ * Coerce any agent-reported list of notes/questions/warnings into plain
+ * strings (objects first-match their `text`-like keys). Shared by the
+ * Story Editor, Brief Coach, World & Cast, Architect and Readiness
+ * normalizers — a malformed payload can never crash a renderer.
+ */
+function toNoteList(value: unknown): string[] {
   return toEditorRecords(value)
     .map(
       (record) =>
-        readEditorText(record, [
+        readRecordText(record, [
           "text",
           "question",
           "query",
@@ -509,21 +515,416 @@ export function normalizeStoryEditorFindings(
   return {
     issueGroups,
     suggestionGroups,
-    queries: toEditorNotes(typed.queries),
-    strengths: toEditorNotes(typed.strengths),
-    unverifiable: toEditorNotes(typed.unverifiable),
+    queries: toNoteList(typed.queries),
+    strengths: toNoteList(typed.strengths),
+    unverifiable: toNoteList(typed.unverifiable),
     total: continuity.length + developmental.length + lineEdits.length + styleSheet.length,
   };
 }
 
-/** Lifecycle status of one Story Studio workflow stage (backend `workflow.py`). */
-export type StageStatus = "locked" | "in_progress" | "needs_review" | "approved";
+/**
+ * Turn an identifier like `brief_coach` or `line_copy` into display copy
+ * ("Brief Coach", "Line Copy"). Used for agent names and field labels that
+ * the served mapping does not provide as prose — display-only derivation,
+ * never a stage→agent binding.
+ */
+export function humanizeIdentifier(value: string): string {
+  return value
+    .split(/[_\-\s]+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+}
 
+/** Display name for an agent id served on a stage (e.g. "Brief Coach"). */
+export function agentDisplayName(agentId: string): string {
+  return humanizeIdentifier(agentId);
+}
+
+/**
+ * UI copy for mode values served on stages (`stage.modes` entries). Purely
+ * presentational: keys are mode values, and unknown/future modes fall back
+ * to their humanized value, so the panel never breaks on a new mode.
+ */
+export const MODE_PRESENTATION: Record<string, { label: string; short: string; placeholder: string }> = {
+  brainstorm: {
+    label: "Brainstorm — ideas and directions",
+    short: "Brainstorm",
+    placeholder: "e.g. Brainstorm three ways the treaty could collapse in chapter 9…",
+  },
+  continue: {
+    label: "Continue — pick up from the selected text",
+    short: "Continue",
+    placeholder: "e.g. Continue from the end of the pasted passage, keeping the tension rising…",
+  },
+  draft: {
+    label: "Draft — write a scene from the brief",
+    short: "Draft",
+    placeholder: "e.g. Draft the scene where Mara first sees the frozen dragon, tense and quiet…",
+  },
+  rewrite: {
+    label: "Rewrite — rework the selected text",
+    short: "Rewrite",
+    placeholder: "e.g. Rewrite the passage tighter, from Ilse's point of view…",
+  },
+  continuity: {
+    label: "Continuity — timeline, facts and world rules",
+    short: "Continuity",
+    placeholder: "e.g. Check whether the siege timeline and Mara's injury still agree with chapters 1-4…",
+  },
+  developmental: {
+    label: "Developmental — plot, pacing and character arcs",
+    short: "Developmental",
+    placeholder: "e.g. Is the mid-book slump real? Where does Kal's arc lose momentum…",
+  },
+  line_copy: {
+    label: "Line & copy edit — sentence-level suggestions",
+    short: "Line & copy",
+    placeholder: "e.g. Tighten repeated phrasing and flag POV slips in this passage…",
+  },
+};
+
+/** Presentation for a served mode value, tolerant of modes not seen yet. */
+export function modePresentation(mode: string): { label: string; short: string; placeholder: string } {
+  return (
+    MODE_PRESENTATION[mode] ?? {
+      label: humanizeIdentifier(mode),
+      short: humanizeIdentifier(mode),
+      placeholder: "Describe what the agent should do with your instruction…",
+    }
+  );
+}
+
+/* --------------------------------------------------------------------------
+ * Per-agent result normalizers (DESIGN_SPEC §3.10 / §4.4). Each mirrors an
+ * `output_schema` in backend/app/agents/prompts.json and is deliberately
+ * tolerant: lists may arrive as null/objects/strings, extra keys are shown
+ * verbatim, and malformed items are skipped rather than crashing the panel.
+ * ------------------------------------------------------------------------ */
+
+/** Brief Coach `output_schema`: clarifying questions + enhanced brief candidate. */
+export interface BriefCoachResult {
+  /** `clarifying_questions` */
+  questions: string[];
+  /** `enhanced_brief` flattened to field/value rows; empty when absent. */
+  briefFields: { field: string; value: string }[];
+  /** `change_summary` rendered as "field: what changed" lines. */
+  changeSummary: string[];
+  /** `assumptions` */
+  assumptions: string[];
+}
+
+export function normalizeBriefCoachResult(
+  result: Record<string, unknown> | null
+): BriefCoachResult {
+  const typed = (result ?? {}) as Record<string, unknown>;
+
+  const brief = typed.enhanced_brief ?? typed.brief_candidate ?? typed.brief;
+  let briefFields: { field: string; value: string }[] = [];
+  if (typeof brief === "string") {
+    const text = brief.trim();
+    briefFields = text ? [{ field: "Enhanced brief", value: text }] : [];
+  } else if (brief && typeof brief === "object") {
+    briefFields = Object.entries(brief as Record<string, unknown>)
+      .map(([key, value]) => ({ field: humanizeIdentifier(key), value: stringifyRunMetadata(value) ?? "" }))
+      .filter((entry) => entry.value.trim().length > 0);
+  }
+
+  const summary = typed.change_summary ?? typed.changes;
+  let changeSummary: string[] = [];
+  if (Array.isArray(summary) || typeof summary === "string") {
+    changeSummary = toNoteList(summary);
+  } else if (summary && typeof summary === "object") {
+    changeSummary = Object.entries(summary as Record<string, unknown>)
+      .map(([key, value]) => {
+        const rendered = stringifyRunMetadata(value);
+        return rendered ? `${humanizeIdentifier(key)}: ${rendered}` : null;
+      })
+      .filter((line): line is string => line !== null);
+  }
+
+  return {
+    questions: toNoteList(typed.clarifying_questions ?? typed.questions),
+    briefFields,
+    changeSummary,
+    assumptions: toNoteList(typed.assumptions),
+  };
+}
+
+/** One proposed canon record from World and Cast Builder. */
+export interface CanonProposal {
+  id: string;
+  /** Display name (falls back to "Record N" when the agent omits one). */
+  name: string;
+  recordType: string | null;
+  content: string | null;
+  /** `suggested_status` — always provisional until the author approves. */
+  suggestedStatus: string | null;
+  confidence: string | null;
+  relationships: string[];
+  openQuestions: string[];
+}
+
+/** World and Cast Builder `output_schema`. */
+export interface WorldCastResult {
+  records: CanonProposal[];
+  relationshipChanges: string[];
+  warnings: string[];
+}
+
+export function normalizeWorldCastProposals(
+  runId: string,
+  result: Record<string, unknown> | null
+): WorldCastResult {
+  const typed = (result ?? {}) as Record<string, unknown>;
+  const records = toEditorRecords(typed.records ?? typed.canon_records ?? typed.proposals).map(
+    (record, index) => ({
+      id: `${runId}-record-${index}`,
+      name:
+        readRecordText(record, ["name", "title", "label"]) ?? `Record ${index + 1}`,
+      recordType: readRecordText(record, ["type", "record_type", "category"]),
+      content: readRecordText(record, ["content", "description", "details", "summary", "text"]),
+      suggestedStatus: readRecordText(record, ["suggested_status", "status"]),
+      confidence: readRecordText(record, ["confidence", "confidence_level", "certainty"]),
+      relationships: toNoteList(record.relationships ?? record.relationship_links),
+      openQuestions: toNoteList(record.open_questions ?? record.questions),
+    })
+  );
+  return {
+    records,
+    relationshipChanges: toNoteList(typed.relationship_changes ?? typed.relationships),
+    warnings: toNoteList(typed.warnings),
+  };
+}
+
+/** One chapter/entry row of the Story Architect outline grid. */
+export interface OutlineEntry {
+  id: string;
+  /** "Chapter 3" when numbered, else "Outline entry N". */
+  label: string;
+  title: string | null;
+  pov: string | null;
+  tense: string | null;
+  wordTarget: string | null;
+  /** Remaining beat fields (location, goal, obstacle, outcome, notes, …). */
+  details: { label: string; value: string }[];
+}
+
+/** Story Architect `output_schema`: direction, question/ending, grid, flags. */
+export interface ArchitectResult {
+  seriesDirection: string | null;
+  bookQuestion: string | null;
+  bookEnding: string | null;
+  outline: OutlineEntry[];
+  sceneCards: string[];
+  risks: string[];
+  assumptions: string[];
+  openQuestions: string[];
+}
+
+export function normalizeArchitectOutline(
+  runId: string,
+  result: Record<string, unknown> | null
+): ArchitectResult {
+  const typed = (result ?? {}) as Record<string, unknown>;
+  const consumed = new Set([
+    "chapter",
+    "chapter_number",
+    "number",
+    "n",
+    "title",
+    "heading",
+    "name",
+    "pov",
+    "point_of_view",
+    "tense",
+    "word_count_target",
+    "word_target",
+    "target_words",
+  ]);
+
+  const outline = toEditorRecords(typed.outline ?? typed.chapters ?? typed.chapter_grid).map(
+    (record, index) => {
+      const number = readRecordText(record, ["chapter", "chapter_number", "number", "n"]);
+      const title = readRecordText(record, ["title", "heading", "name"]);
+      // A scalar item coerced by toEditorRecords arrives as `{ text }` only.
+      const keys = Object.keys(record);
+      const plainText =
+        keys.length === 1 && keys[0] === "text" ? stringifyRunMetadata(record.text) : null;
+      const details = plainText
+        ? [{ label: "Plan", value: plainText }]
+        : Object.entries(record)
+            .filter(([key]) => !consumed.has(key))
+            .map(([key, value]) => ({
+              label: humanizeIdentifier(key),
+              value: stringifyRunMetadata(value) ?? "",
+            }))
+            .filter((entry) => entry.value.trim().length > 0);
+      return {
+        id: `${runId}-outline-${index}`,
+        label: number ? `Chapter ${number}` : (title ?? `Outline entry ${index + 1}`),
+        title,
+        pov: readRecordText(record, ["pov", "point_of_view"]),
+        tense: readRecordText(record, ["tense"]),
+        wordTarget: readRecordText(record, ["word_count_target", "word_target", "target_words"]),
+        details,
+      };
+    }
+  );
+
+  return {
+    seriesDirection: readRecordText(typed, ["series_direction", "series"]),
+    bookQuestion: readRecordText(typed, ["book_question", "central_question", "question"]),
+    bookEnding: readRecordText(typed, ["book_ending_direction", "book_ending", "ending_direction"]),
+    outline,
+    sceneCards: toNoteList(typed.scene_cards ?? typed.scene_board),
+    risks: toNoteList(typed.risks ?? typed.causal_flags),
+    assumptions: toNoteList(typed.assumptions),
+    openQuestions: toNoteList(typed.open_questions ?? typed.questions),
+  };
+}
+
+export type ReadinessStatus = "complete" | "incomplete" | "not_applicable" | "unknown";
+
+/** One publication-readiness checklist item. */
+export interface ReadinessItem {
+  label: string;
+  status: ReadinessStatus;
+  /** Text version of the status — the UI never relies on color alone. */
+  statusLabel: string;
+  notes: string | null;
+}
+
+/** Publication Readiness Advisor `output_schema`. */
+export interface ReadinessResult {
+  route: string | null;
+  checklist: ReadinessItem[];
+  missingMaterials: string[];
+  warnings: string[];
+}
+
+const READINESS_STATUS_LABELS: Record<Exclude<ReadinessStatus, "unknown">, string> = {
+  complete: "Complete",
+  incomplete: "Incomplete",
+  not_applicable: "Not applicable",
+};
+
+function classifyReadinessStatus(raw: string | null): { status: ReadinessStatus; label: string } {
+  const value = (raw ?? "").trim().toLowerCase().replace(/[\s\-/]+/g, "_");
+  if (!value) return { status: "unknown", label: "No status reported" };
+  if (/(^|_)not_?(applicable|available)|n_a|^na$/.test(value)) {
+    return { status: "not_applicable", label: READINESS_STATUS_LABELS.not_applicable };
+  }
+  if (/incomplete|pending|missing|not_started|not_done/.test(value)) {
+    return { status: "incomplete", label: READINESS_STATUS_LABELS.incomplete };
+  }
+  if (/complete|done|finished|ready/.test(value)) {
+    return { status: "complete", label: READINESS_STATUS_LABELS.complete };
+  }
+  return { status: "unknown", label: humanizeIdentifier(value) };
+}
+
+export function normalizeReadinessChecklist(
+  result: Record<string, unknown> | null
+): ReadinessResult {
+  const typed = (result ?? {}) as Record<string, unknown>;
+  const checklist = toEditorRecords(typed.checklist ?? typed.items).map((record, index) => {
+    const label =
+      readRecordText(record, ["item", "label", "check", "name", "task", "text"]) ??
+      `Check ${index + 1}`;
+    const raw = readRecordText(record, ["status", "state", "result"]);
+    const classified = classifyReadinessStatus(raw);
+    return {
+      label,
+      status: classified.status,
+      statusLabel: classified.label,
+      notes: readRecordText(record, ["notes", "note", "comment", "detail"]),
+    };
+  });
+  const route = readRecordText(typed, ["route", "path"]);
+  return {
+    route: route ? humanizeIdentifier(route) : null,
+    checklist,
+    missingMaterials: toNoteList(typed.missing_materials ?? typed.missing),
+    warnings: toNoteList(typed.warnings),
+  };
+}
+
+/** Fallback rendering for a served agent without a dedicated renderer. */
+export interface GenericResultSection {
+  heading: string;
+  lines: string[];
+}
+
+export function normalizeGenericResult(
+  result: Record<string, unknown> | null
+): GenericResultSection[] {
+  if (!result) return [];
+  return Object.entries(result)
+    .map(([key, value]) => ({
+      heading: humanizeIdentifier(key),
+      lines: Array.isArray(value)
+        ? toNoteList(value)
+        : (() => {
+            const text = stringifyRunMetadata(value);
+            return text ? [text] : [];
+          })(),
+    }))
+    .filter((section) => section.lines.length > 0);
+}
+
+/**
+ * Renderer dispatch: agent_id → normalizer. Keys exist per agent because
+ * renderers are *keyed by* the served `agent_id` (DESIGN_SPEC §3.10); the
+ * stage→agent *binding* itself is never computed here — it comes from the
+ * stages response. Unknown/served-later agent ids fall back to the generic
+ * renderer instead of disappearing from the UI.
+ */
+export const AGENT_RESULT_RENDERERS: Record<
+  string,
+  (runId: string, result: Record<string, unknown> | null) => unknown
+> = {
+  brief_coach: (_runId, result) => normalizeBriefCoachResult(result),
+  world_and_cast_builder: (runId, result) => normalizeWorldCastProposals(runId, result),
+  story_architect: (runId, result) => normalizeArchitectOutline(runId, result),
+  drafting_partner: (_runId, result) => normalizeDraftingOptions(result),
+  story_editor: (runId, result) => normalizeStoryEditorFindings(runId, result),
+  publication_readiness_advisor: (_runId, result) => normalizeReadinessChecklist(result),
+};
+
+/** True when `agentId` has a dedicated (non-generic) result renderer. */
+export function hasDedicatedRenderer(agentId: string): boolean {
+  return Object.prototype.hasOwnProperty.call(AGENT_RESULT_RENDERERS, agentId);
+}
+
+/** Lifecycle status of one Story Studio workflow stage (backend `workflow.py`). */
+export type StageStatus = "locked" | "in_progress" | "needs_review" | "approved";/**
+ * One Story Studio workflow stage as served by
+ * `GET /api/novels/{id}/stages`.
+ *
+ * Since the Story Studio wiring change (DESIGN_SPEC §3.10 / Architecture
+ * §4.2, ADR-010) the response is additive: each stage also carries the
+ * backend-owned `STAGE_AGENT_MAP` binding for that stage. The UI renders
+ * the agent panel **only** from these served fields — it must not keep its
+ * own stage→agent table:
+ *
+ * - `agent_id`: the agent this stage offers. `null` marks an author-only
+ *   stage (`final_checks`); `undefined` means the backend predates the
+ *   additive contract, so no agent controls may be shown.
+ * - `modes`: mode values to offer, in offer order (e.g. `line_copy` before
+ *   `continuity` on `editorial_passes`). Absent/empty = single-pass agent.
+ * - `default_mode`: the mode preselected in the UI.
+ * - `label`: human-readable stage name (e.g. "Creative Brief").
+ */
 export interface Stage {
   stage_type: string;
   position: number;
   status: StageStatus;
   approved_version_id: number | null;
+  agent_id?: string | null;
+  modes?: string[] | null;
+  default_mode?: string | null;
+  label?: string | null;
 }
 
 /** Body returned by the approve endpoint: the stage just approved. */

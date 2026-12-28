@@ -2,63 +2,35 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { createClient } from "@/lib/supabaseClient";
-import { approveStage, getStages, type Stage, type StageStatus } from "@/lib/api";
+import {
+  agentDisplayName,
+  approveStage,
+  getStages,
+  type Stage,
+} from "@/lib/api";
+import StageAgentPanel, {
+  APPROVABLE_STATUSES,
+  stageLabel,
+  stageStatusVisual,
+} from "./StageAgentPanel";
 
 /**
- * Story Studio stage rail: shows the 8 workflow stages in pipeline order
- * with their status (locked / in progress / needs review / approved) and an
- * Approve action for stages awaiting approval. Backed by
- * `GET /api/novels/{id}/stages` and `POST /api/novels/{id}/stages/{type}/approve`.
+ * Story Studio stage rail (DESIGN_SPEC §2.2 / §3.10).
+ *
+ * Lists the 8 workflow stages in pipeline order from
+ * `GET /api/novels/{id}/stages`, each with its status badge and the mapped
+ * agent label served on the stage (`agent_id`) — the rail never derives the
+ * agent itself (UI-ADR-1). Selecting a stage renders the generic
+ * `StageAgentPanel` for it below the list.
+ *
+ * Actions on a stage row:
+ * - Approve — shown only when the stage is `in_progress` or `needs_review`
+ *   (REQ-032); also available from the panel.
+ * - Locked stages show no run or approve affordance; selecting one renders
+ *   the panel's explanation naming the prerequisite stage (REQ-034).
+ * - Approved/earlier stages stay selectable — backward navigation is always
+ *   open (REQ-007).
  */
-
-const STAGE_LABELS: Record<string, string> = {
-  creative_brief: "Creative Brief",
-  world_and_cast: "World and Cast",
-  story_design: "Story Design",
-  draft: "Draft",
-  structural_review: "Structural Review",
-  editorial_passes: "Editorial Passes",
-  publication_preparation: "Publication Preparation",
-  final_checks: "Final Checks",
-};
-
-const STATUS_LABELS: Record<StageStatus, string> = {
-  locked: "Locked",
-  in_progress: "In progress",
-  needs_review: "Needs review",
-  approved: "Approved",
-};
-
-// Status pill + step-marker styles. Text labels accompany every color so the
-// state is never conveyed by color alone (WCAG 1.4.1); pill colors meet AA
-// contrast for the text sizes used here.
-const STATUS_BADGE_STYLES: Record<StageStatus, string> = {
-  locked: "bg-gray-100 text-gray-600",
-  in_progress: "bg-blue-100 text-blue-800",
-  needs_review: "bg-amber-100 text-amber-800",
-  approved: "bg-green-100 text-green-800",
-};
-
-const STATUS_MARKER_STYLES: Record<StageStatus, string> = {
-  locked: "border-gray-300 bg-white text-gray-500",
-  in_progress: "border-blue-500 bg-blue-50 text-blue-800",
-  needs_review: "border-amber-500 bg-amber-50 text-amber-800",
-  approved: "border-green-600 bg-green-600 text-white",
-};
-
-/** Stages the user is allowed to approve from the UI. */
-const APPROVABLE_STATUSES: StageStatus[] = ["in_progress", "needs_review"];
-
-function statusStyle(status: string): { badge: string; marker: string; label: string } {
-  const key = (Object.keys(STATUS_LABELS) as StageStatus[]).includes(status as StageStatus)
-    ? (status as StageStatus)
-    : "locked";
-  return { badge: STATUS_BADGE_STYLES[key], marker: STATUS_MARKER_STYLES[key], label: STATUS_LABELS[key] };
-}
-
-function stageLabel(stage: Stage): string {
-  return STAGE_LABELS[stage.stage_type] ?? stage.stage_type;
-}
 
 async function getAccessToken(): Promise<string> {
   const supabase = createClient();
@@ -69,29 +41,45 @@ async function getAccessToken(): Promise<string> {
   return session.access_token;
 }
 
+/** Initial selection: the stage awaiting the author, else the first one. */
+function pickInitialStage(stages: Stage[]): string | null {
+  const inProgress = stages.find((s) => s.status === "in_progress");
+  const needsReview = stages.find((s) => s.status === "needs_review");
+  const open = stages.find((s) => s.status !== "approved" && s.status !== "locked");
+  return (inProgress ?? needsReview ?? open ?? stages[0])?.stage_type ?? null;
+}
+
 export default function StageRail({ novelId }: { novelId: number }) {
   const [stages, setStages] = useState<Stage[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [approving, setApproving] = useState<string | null>(null);
+  const [selectedType, setSelectedType] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<Stage[] | null> => {
     setError(null);
     try {
       const token = await getAccessToken();
       const data = await getStages(novelId, token);
       // Backend already orders by position; sort defensively in case it changes.
-      setStages([...data].sort((a, b) => a.position - b.position));
+      const ordered = [...data].sort((a, b) => a.position - b.position);
+      setStages(ordered);
+      return ordered;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load workflow stages.");
+      return null;
     } finally {
       setLoading(false);
     }
   }, [novelId]);
 
   useEffect(() => {
-    void refresh();
+    void refresh().then((ordered) => {
+      if (ordered && ordered.length > 0) {
+        setSelectedType((prev) => prev ?? pickInitialStage(ordered));
+      }
+    });
   }, [refresh]);
 
   async function handleApprove(stage: Stage) {
@@ -102,14 +90,26 @@ export default function StageRail({ novelId }: { novelId: number }) {
     try {
       const token = await getAccessToken();
       await approveStage(novelId, stage.stage_type, token);
-      await refresh();
-      setNotice(`${label} approved.`);
+      const ordered = await refresh();
+      const index = ordered?.findIndex((s) => s.stage_type === stage.stage_type) ?? -1;
+      const successor = index >= 0 && ordered ? ordered[index + 1] : undefined;
+      if (successor && successor.status !== "locked") {
+        // Approval advances exactly one stage (REQ-032): follow the selection.
+        setSelectedType(successor.stage_type);
+        setNotice(`${label} approved. ${stageLabel(successor)} is now in progress.`);
+      } else if (successor) {
+        setNotice(`${label} approved.`);
+      } else {
+        setNotice(`${label} approved — all eight stages are complete.`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : `Failed to approve ${label}.`);
     } finally {
       setApproving(null);
     }
   }
+
+  const selected = stages?.find((s) => s.stage_type === selectedType) ?? null;
 
   return (
     <section className="rounded border border-gray-200 p-4" aria-labelledby="stage-rail-heading">
@@ -129,7 +129,7 @@ export default function StageRail({ novelId }: { novelId: number }) {
         )}
       </div>
 
-      {/* Screen-reader announcements for approvals and errors. */}
+      {/* Screen-reader announcements for approvals, selection and errors. */}
       <div aria-live="polite" className="contents">
         {notice && <p className="mb-2 text-sm text-green-700">{notice}</p>}
         {error && (
@@ -148,13 +148,17 @@ export default function StageRail({ novelId }: { novelId: number }) {
       {!loading && stages !== null && stages.length > 0 && (
         <ol className="space-y-1">
           {stages.map((stage) => {
-            const style = statusStyle(stage.status);
+            const style = stageStatusVisual(stage.status);
             const canApprove = APPROVABLE_STATUSES.includes(stage.status);
             const isApproving = approving === stage.stage_type;
+            const isSelected = stage.stage_type === selectedType;
             return (
               <li
                 key={stage.stage_type}
-                className="flex items-center gap-3 rounded px-2 py-1.5"
+                aria-current={isSelected ? "step" : undefined}
+                className={`flex items-center gap-3 rounded px-2 py-1.5 ${
+                  isSelected ? "bg-indigo-50" : ""
+                }`}
               >
                 <span
                   aria-hidden="true"
@@ -162,9 +166,29 @@ export default function StageRail({ novelId }: { novelId: number }) {
                 >
                   {stage.status === "approved" ? "✓" : stage.position + 1}
                 </span>
-                <span className="min-w-0 flex-1 truncate text-sm font-medium text-gray-800">
-                  {stageLabel(stage)}
-                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedType(stage.stage_type)}
+                  aria-pressed={isSelected}
+                  className="min-w-0 flex-1 rounded text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                >
+                  <span className="block truncate text-sm font-medium text-gray-800">
+                    {stageLabel(stage)}
+                  </span>
+                  {/* Mapped agent label straight from the served stage object. */}
+                  {typeof stage.agent_id === "string" ? (
+                    <span className="block truncate text-xs text-gray-500">
+                      Agent: {agentDisplayName(stage.agent_id)}
+                      {stage.modes && stage.modes.length > 0
+                        ? ` · ${stage.modes.length} modes`
+                        : ""}
+                    </span>
+                  ) : stage.agent_id === null ? (
+                    <span className="block truncate text-xs text-gray-500">
+                      Author-only gate — no agent
+                    </span>
+                  ) : null}
+                </button>
                 {stage.status === "approved" && stage.approved_version_id !== null && (
                   <span className="shrink-0 text-xs text-gray-500">
                     v{stage.approved_version_id}
@@ -175,21 +199,40 @@ export default function StageRail({ novelId }: { novelId: number }) {
                 >
                   {style.label}
                 </span>
+                {/* Approve only for in_progress / needs_review (REQ-032);
+                    locked stages offer no run or approve action (REQ-034). */}
                 {canApprove && (
                   <button
                     type="button"
                     onClick={() => void handleApprove(stage)}
                     disabled={approving !== null}
                     aria-label={`Approve ${stageLabel(stage)}`}
-                    className="shrink-0 rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
+                    className="shrink-0 rounded border-2 border-emerald-600 bg-white px-3 py-0.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 disabled:opacity-50"
                   >
                     {isApproving ? "Approving…" : "Approve"}
                   </button>
+                )}
+                {stage.status === "locked" && (
+                  <span className="shrink-0 text-xs text-gray-400" aria-hidden="true">
+                    🔒
+                  </span>
                 )}
               </li>
             );
           })}
         </ol>
+      )}
+
+      {/* Stage-driven agent panel for the selected stage (DESIGN_SPEC §3.10).
+          Keyed by stage so switching selection resets run state. */}
+      {!loading && selected !== null && stages !== null && (
+        <StageAgentPanel
+          key={selected.stage_type}
+          novelId={novelId}
+          stage={selected}
+          stages={stages}
+          onStagesChanged={() => void refresh()}
+        />
       )}
     </section>
   );
