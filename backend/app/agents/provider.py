@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
-from typing import Any, Callable
+from typing import Any, Callable, Dict, List
 
 _USAGE_ALIASES = {
     "input_tokens": ("input_tokens", "prompt_tokens"),
@@ -90,6 +90,62 @@ def _supports_include_usage(llm: Any) -> bool:
         return False
 
 
+_SCALAR_PYDANTIC_TYPES: Dict[str, type] = {
+    "string": str,
+    "integer": int,
+    "number": float,
+    "boolean": bool,
+}
+
+
+def _pydantic_type(node: Any) -> Any:
+    """Map one JSON-Schema node to a concrete pydantic annotation.
+
+    Guarantees the generated schema always carries a ``type``: a bare ``Any``
+    serialises to ``{}`` (no type), which strict ``response_format`` providers
+    reject with HTTP 400. Unknown/legacy shapes degrade to ``dict`` (or ``str``
+    for a plain description string) rather than ``Any`` so the emitted schema
+    stays valid.
+    """
+    if isinstance(node, dict):
+        kind = node.get("type")
+        if kind in _SCALAR_PYDANTIC_TYPES:
+            return _SCALAR_PYDANTIC_TYPES[kind]
+        if kind == "array":
+            return List[_pydantic_type(node.get("items") or {"type": "object"})]
+        if kind == "object":
+            return dict
+    elif isinstance(node, str):
+        # Legacy: a plain description string carried no type; treat it as text.
+        return str
+    return dict
+
+
+def _field_description(node: Any) -> str:
+    """Description for a schema node (also accepts a legacy plain-string node)."""
+    if isinstance(node, dict):
+        return str(node.get("description", ""))
+    if isinstance(node, str):
+        return node
+    return ""
+
+
+def _build_output_model(output_schema: dict) -> Any:
+    """Create the ``AgentOutput`` pydantic model from a typed ``output_schema``.
+
+    Each field is annotated with a concrete type derived from its schema node,
+    so every generated JSON-Schema property carries a ``type`` (never an empty
+    schema). Raises on an empty schema — callers guard for that first.
+    """
+    from pydantic import Field, create_model
+
+    fields = {
+        name: (_pydantic_type(node), Field(description=_field_description(node)))
+        for name, node in output_schema.items()
+    }
+    return create_model("AgentOutput", **fields)
+
+
 def _build_llm() -> Any:
     from dotenv import load_dotenv
 
@@ -113,12 +169,9 @@ def _build_llm() -> Any:
 
 
 def _langchain_model(system_prompt: str, user_text: str, output_schema: dict) -> dict:
-    from pydantic import Field, create_model
-
     llm = _build_llm()
     if output_schema:
-        fields = {name: (Any, Field(description=desc)) for name, desc in output_schema.items()}
-        Output = create_model("AgentOutput", **fields)
+        Output = _build_output_model(output_schema)
         messages = [("system", system_prompt), ("human", user_text)]
         chain: Any = None
         if _supports_include_usage(llm):

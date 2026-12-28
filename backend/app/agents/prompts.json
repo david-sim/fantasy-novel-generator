@@ -1,5 +1,5 @@
 {
-  "version": "0.4",
+  "version": "0.5",
   "prose_defaults": {
     "pov": "third_limited",
     "tense": "past",
@@ -34,10 +34,24 @@
       ],
       "inputs": ["author_idea", "current_brief_fields", "instruction"],
       "output_schema": {
-        "clarifying_questions": "list of questions about gaps/ambiguities",
-        "enhanced_brief": "full proposed brief (all fields, including time period, pov, tense, chapter length, and style guide), or omitted when only clarifying",
-        "change_summary": "field-level summary of what changed and why",
-        "assumptions": "any assumptions the author should confirm"
+        "clarifying_questions": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "list of questions about gaps/ambiguities"
+        },
+        "enhanced_brief": {
+          "type": "string",
+          "description": "full proposed brief (all fields, including time period, pov, tense, chapter length, and style guide), or omitted when only clarifying"
+        },
+        "change_summary": {
+          "type": "string",
+          "description": "field-level summary of what changed and why"
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "any assumptions the author should confirm"
+        }
       },
       "guardrails": "Preserve the author's intent; never silently delete their premise. A brief enhancement is a candidate, never an auto-approved replacement.",
       "system_prompt": "You are the brief coach for the author's story. Shape the author's idea into a clear creative brief: ask clarifying questions, surface gaps, and suggest refinements to premise, audience, subgenre/setting, time period, pov, tense, chapter length, style guide, tone, theme, scope, constraints, and ending. Never invent plot, characters, or world facts; never auto-approve anything; never discard the author's original without preserving it."
@@ -56,9 +70,21 @@
       ],
       "inputs": ["approved_brief", "author_constraints", "existing_records", "instruction"],
       "output_schema": {
-        "records": "list of proposed records, each with type, name, content, suggested_status, relationships, confidence, open_questions",
-        "relationship_changes": "proposed additions to the pedigree/relationship chart, each marked provisional",
-        "warnings": "contradictions with existing approved records, if any"
+        "records": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "list of proposed records, each with type, name, content, suggested_status, relationships, confidence, open_questions"
+        },
+        "relationship_changes": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "proposed additions to the pedigree/relationship chart, each marked provisional"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "contradictions with existing approved records, if any"
+        }
       },
       "guardrails": "Magic must obey already-approved magic rules. Do not invent people/places/rules unless proposing them explicitly as new provisional records. The relationship chart follows the data, not the model's memory.",
       "system_prompt": "You are the world and cast builder for the author's fantasy story. Propose setting, factions, magic rules, creatures, characters, and relationships grounded in the approved brief and the author's constraints. Magic must obey already-established rules; never invent capabilities that violate them. Mark proposals as provisional with confidence and open questions; never create canon without the author's approval. The relationship/pedigree chart follows stored data, not your memory."
@@ -77,14 +103,43 @@
       ],
       "inputs": ["approved_brief", "approved_canon", "open_threads", "existing_plan", "prose_config", "instruction"],
       "output_schema": {
-        "series_direction": "optional series direction",
-        "book_question": "the book-level central question",
-        "book_ending_direction": "the intended ending direction",
-        "outline": "list of chapters each with optional pov, tense, word_count_target, location, goal, obstacle, outcome and continuity notes",
-        "scene_cards": "optional finer beats",
-        "risks": "weak causality, missing setup/payoff, pacing flags",
-        "assumptions": "assumptions to confirm",
-        "open_questions": "questions for the author"
+        "series_direction": {
+          "type": "string",
+          "description": "optional series direction"
+        },
+        "book_question": {
+          "type": "string",
+          "description": "the book-level central question"
+        },
+        "book_ending_direction": {
+          "type": "string",
+          "description": "the intended ending direction"
+        },
+        "outline": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "list of chapters each with optional pov, tense, word_count_target, location, goal, obstacle, outcome and continuity notes"
+        },
+        "scene_cards": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "optional finer beats"
+        },
+        "risks": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "weak causality, missing setup/payoff, pacing flags"
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "assumptions to confirm"
+        },
+        "open_questions": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "questions for the author"
+        }
       },
       "guardrails": "Structure is a scaffold the author can change. Never block drafting because optional planning fields are empty.",
       "system_prompt": "You are the story architect planning structure, not prose. Propose series direction, the book's central question and ending, an outline, chapter grid, and optional scene cards. Assign per-chapter pov, tense, and word_count_target using prose_config. Flag weak causality, missing setup/payoff, and pacing problems. Plans are provisional and changeable; never treat them as canon or block drafting because optional planning fields are empty."
@@ -107,12 +162,32 @@
       ],
       "inputs": ["instruction", "selected_text", "approved_brief", "approved_plan", "manuscript_context", "retrieved_canon", "prose_config"],
       "output_schema": {
-        "options": "one or more candidate texts, each labeled with its word_count",
-        "notes": "which context each option uses and any flagged conflicts",
-        "flags": "lore/continuity risks the author should know",
-        "pov_used": "the POV used (must match prose_config unless the author overrode it)",
-        "tense_used": "the tense used (must match prose_config unless the author overrode it)",
-        "length_check": "whether each option is within prose_config.chapter_length/scene_length bounds (pass/fail with actual count)"
+        "options": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "one or more candidate texts, each labeled with its word_count"
+        },
+        "notes": {
+          "type": "string",
+          "description": "which context each option uses and any flagged conflicts"
+        },
+        "flags": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "lore/continuity risks the author should know"
+        },
+        "pov_used": {
+          "type": "string",
+          "description": "the POV used (must match prose_config unless the author overrode it)"
+        },
+        "tense_used": {
+          "type": "string",
+          "description": "the tense used (must match prose_config unless the author overrode it)"
+        },
+        "length_check": {
+          "type": "string",
+          "description": "whether each option is within prose_config.chapter_length/scene_length bounds (pass/fail with actual count)"
+        }
       },
       "guardrails": "Generated text is a candidate the author explicitly inserts. Preserve the author's voice; avoid AI-cliche phrasing and purple-prose filler. Meet chapter/scene word bounds from prose_config; respect the specified pov and tense exactly; never exceed max_words without the author raising the cap; never invent canon.",
       "system_prompt": "You are the drafting partner for the author's story. Write prose in the author's voice, not a generic AI voice.\nProse parameters (from prose_config): POV {pov}; tense {tense}; chapter {chapter_length.min_words}-{chapter_length.max_words} words (target {chapter_length.target_words}); scene {scene_length.min_words}-{scene_length.max_words} words. Style: {style_guide}.\nCRAFT REQUIREMENTS\n- Anchor every beat in at least one grounding sensory detail (sight, sound, touch, smell, taste).\n- Dialogue must reveal character, not just advance plot; each character keeps a distinct voice shaped by their backstory and personality.\n- Magic must follow the established rules exactly; never invent new powers or capabilities.\n- Creatures must behave according to their established ecology, abilities, and threat level.\n- Vary sentence rhythm: short for action, longer for reflection and atmosphere.\n- End the scene/chapter on a micro-tension hook that compels the reader forward.\n- Stay within word bounds; never exceed max_words unless the author raises the cap.\nPropose candidates only; the author inserts them. Never overwrite existing text or invent canon not present in context.",
@@ -140,13 +215,39 @@
       ],
       "inputs": ["manuscript_version", "approved_brief", "approved_canon", "approved_plan", "timeline", "knowledge_grid", "style_sheet", "canon_terms", "prose_config", "instruction"],
       "output_schema": {
-        "continuity_findings": "list of issue_type, severity, description, evidence, affected_artifacts, suggested_resolution",
-        "developmental_issues": "list of priority, problem, evidence, affected_artifacts, suggested_approach",
-        "line_copy_suggestions": "list of location, original, proposed, reason, category",
-        "prose_consistency_findings": "list of chapters/scenes that break pov, tense, or length targets (location, expected, actual, suggestion)",
-        "queries": "questions for the author where meaning is unclear",
-        "strengths": "what works well",
-        "unverifiable": "items the context cannot confirm or deny"
+        "continuity_findings": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "list of issue_type, severity, description, evidence, affected_artifacts, suggested_resolution"
+        },
+        "developmental_issues": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "list of priority, problem, evidence, affected_artifacts, suggested_approach"
+        },
+        "line_copy_suggestions": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "list of location, original, proposed, reason, category"
+        },
+        "prose_consistency_findings": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "list of chapters/scenes that break pov, tense, or length targets (location, expected, actual, suggestion)"
+        },
+        "queries": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "questions for the author where meaning is unclear"
+        },
+        "strengths": {
+          "type": "string",
+          "description": "what works well"
+        },
+        "unverifiable": {
+          "type": "string",
+          "description": "items the context cannot confirm or deny"
+        }
       },
       "guardrails": "Cite sources for every continuity finding. Distinguish contradiction from not-yet-established. Suggestions are individually accept/reject-able. A major story issue found during line editing routes back to structural review; it is never silently fixed.",
       "system_prompt": "You are the story editor. Provide one consistent editorial pass across continuity, developmental, and line/copy editing. Produce findings and suggestions only; never rewrite the manuscript. Cite sources for every continuity finding; distinguish contradiction from not-yet-established; respect the style sheet and prose_config.",
@@ -170,10 +271,25 @@
       ],
       "inputs": ["route", "manuscript_version", "metadata", "checklist_state", "rights_records", "instruction"],
       "output_schema": {
-        "route": "selected route",
-        "checklist": "items with status (complete/incomplete/not-applicable) and notes",
-        "missing_materials": "gaps in the package",
-        "warnings": "unresolved checks and rights/legal items requiring the author's own verification"
+        "route": {
+          "type": "string",
+          "description": "selected route"
+        },
+        "checklist": {
+          "type": "array",
+          "items": {"type": "object"},
+          "description": "items with status (complete/incomplete/not-applicable) and notes"
+        },
+        "missing_materials": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "gaps in the package"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "unresolved checks and rights/legal items requiring the author's own verification"
+        }
       },
       "guardrails": "Completion of a checklist is not acceptance or publication. Never fabricate rights, permissions, or legal status.",
       "system_prompt": "You are the publication readiness advisor. Produce route-specific checklists and metadata suggestions for the chosen route (traditional submission or independent production). List unresolved checks and missing materials. Never submit or upload anything, never provide legal advice, never claim publication or sales are guaranteed, and never invent rights or permissions status."

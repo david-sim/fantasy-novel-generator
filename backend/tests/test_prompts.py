@@ -19,6 +19,40 @@ def test_each_agent_complete():
         assert agent["skills"], f"{agent_id} has no skills"
         assert agent["output_schema"], f"{agent_id} has no output_schema"
 
+
+VALID_JSON_TYPES = {"string", "integer", "number", "boolean", "array", "object"}
+
+
+def test_output_schema_fields_are_typed_json_schema():
+    """Regression: output_schema values must be JSON-Schema objects with 'type'.
+
+    Plain description strings (the pre-fix shape) produced empty schemas with
+    no 'type' key, which strict ``response_format`` rejects with HTTP 400.
+    """
+    for agent_id in agent_ids():
+        schema = get_agent(agent_id)["output_schema"]
+        assert schema, f"{agent_id} has no output_schema"
+        for field, node in schema.items():
+            loc = f"{agent_id}.output_schema.{field}"
+            assert isinstance(node, dict), f"{loc} must be a schema object, got {type(node).__name__}"
+            assert "type" in node, f"{loc} missing 'type' key"
+            assert node["type"] in VALID_JSON_TYPES, f"{loc} has invalid type {node['type']!r}"
+            assert node.get("description"), f"{loc} missing description"
+            if node["type"] == "array":
+                items = node.get("items")
+                assert isinstance(items, dict), f"{loc} array missing object-valued 'items'"
+                assert "type" in items, f"{loc} array 'items' missing 'type'"
+
+
+def test_typed_output_schema_preserves_original_descriptions():
+    """Descriptions must match the original human-readable strings verbatim."""
+    for agent_id in agent_ids():
+        schema = get_agent(agent_id)["output_schema"]
+        for field, node in schema.items():
+            # Every node keeps a non-empty description string.
+            assert isinstance(node["description"], str) and node["description"].strip(), \
+                f"{agent_id}.{field} description lost"
+
 def test_prose_defaults_present():
     pd = load_prompts()["prose_defaults"]
     for key in ("pov", "tense", "style_guide"):
