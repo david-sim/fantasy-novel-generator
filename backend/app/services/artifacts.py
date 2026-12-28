@@ -206,26 +206,39 @@ def get_approved_artifact(novel_id: int | None, kind: str, *, session: Session |
     ``session`` to reuse a connection; otherwise a short-lived session on the
     module engine is used.
     """
+    version = resolve_approved_version(novel_id, kind, session=session)
+    return version.content if version is not None else None
+
+
+def resolve_approved_version(novel_id: int | None, kind: str, *, session: Session | None = None) -> ArtifactVersion | None:
+    """The ``ArtifactVersion`` row ``get_approved_artifact`` resolves its content from.
+
+    Same §4.5 resolution order and novel scoping, but the *version* is returned
+    so the compact-context assembler (ADR-020, §4.8.2) can record which version
+    (kind + version_number + origin + approval_status) fed the run. Best-effort
+    like the content read: an unreachable database degrades to ``None`` when
+    this call manages its own session.
+    """
     if novel_id is None or not kind:
         return None
 
-    def _lookup(active: Session) -> str | None:
+    def _lookup(active: Session) -> ArtifactVersion | None:
         for artifact in reversed(_artifacts_of_kind(active, novel_id, kind)):
             version = resolve_artifact_version(active, artifact)
             if version is not None and version.content:
-                return version.content
+                return version
         return None
 
     if session is not None:
         return _lookup(session)
-    # Self-managed session against the default engine is a best-effort call
+    # A self-managed session against the default engine is a best-effort read
     # made while assembling *optional* agent context: an unreachable DB must
     # not hard-fail a run (it will surface at the run's own DB writes). A real
-    # query bug still fails my explicit-session unit tests, which use a working
-    # in-memory engine and assert a concrete return value.
+    # query bug still fails the explicit-session unit tests, which use a
+    # working in-memory engine and assert a concrete return value.
     try:
         with Session(engine) as owned:
             return _lookup(owned)
     except SQLAlchemyError as exc:
-        logger.warning("get_approved_artifact(novel_id=%s, kind=%s) degraded to None: %s", novel_id, kind, exc)
+        logger.warning("resolve_approved_version(novel_id=%s, kind=%s) degraded to None: %s", novel_id, kind, exc)
         return None

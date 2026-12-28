@@ -6,10 +6,11 @@ Covers:
   alongside the existing metadata;
 - ``get_approved_artifact`` resolution order (approved stage version →
   explicitly approved version → current version → None), novel-scoped;
-- ``tasks.py`` populating ``approved_brief``/``approved_canon``/``approved_plan``
-  into the agent inputs from the persisted artifacts.
+- ``tasks.py`` populating the compact context (§4.8.2): ``context_digest`` +
+  ``retrieved_canon`` + ``context_contract`` from the persisted artifacts.
 """
 
+import inspect
 import os
 
 os.environ.setdefault("SUPABASE_JWT_SECRET", "test-secret")
@@ -17,7 +18,7 @@ os.environ.setdefault("OPENAI_API_KEY", "sk-test")
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy import create_engine, select  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
@@ -38,6 +39,7 @@ from app.db.models import (  # noqa: E402
     WorkflowStage,
 )
 from app.main import app  # noqa: E402
+from app.services import context  # noqa: E402
 from app.services.artifacts import (  # noqa: E402
     get_approved_artifact,
     resolve_approved_version_id,
@@ -79,6 +81,9 @@ def studio_engine(monkeypatch):
     monkeypatch.setattr(artifacts_api, "engine", engine)
     monkeypatch.setattr(stages_api, "engine", engine)
     monkeypatch.setattr("app.services.artifacts.engine", engine)
+    # ``app.services.context`` opens its own session through the models engine,
+    # so the compact-context assembler has to read the same schema.
+    monkeypatch.setattr("app.db.models.engine", engine)
     app.dependency_overrides[get_current_user_id] = lambda: OWNER
     yield engine
     app.dependency_overrides.pop(get_current_user_id, None)
@@ -144,15 +149,15 @@ def test_versions_endpoint_returns_content_and_source_context(novel_id):
 
     response = client.get(f"/api/artifacts/{artifact_id}/versions")
     assert response.status_code == 200, response.text
-    assert response.json() == [
-        {
-            "version_number": 1,
-            "origin": "agent",
-            "approval_status": "provisional",
-            "content": "The canon document",
-            "source_context": {"run_id": "run-42"},
-        }
-    ]
+    entry = response.json()[0]
+    assert entry["version_number"] == 1
+    assert entry["origin"] == "agent"
+    assert entry["approval_status"] == "provisional"
+    assert entry["content"] == "The canon document"
+    assert entry["source_context"] == {"run_id": "run-42"}
+    # ADR-021: the history rows also carry the change note + timestamp.
+    assert entry["change_summary"] is None
+    assert entry["created_at"]
 
 
 def test_versions_endpoint_owner_scoped(novel_id, studio_engine):
@@ -266,8 +271,12 @@ def _capture_invoke():
 
 @pytest.fixture
 def approved_db(studio_engine, novel_id, monkeypatch):
-    """Accept brief/canon/plan + approve the owning stages; no vector retrieval."""
-    monkeypatch.setattr(tasks, "retrieve", lambda *args, **kwargs: [])
+    """Accept brief/canon/plan + approve the owning stages; no vector retrieval.
+
+    The canon Accept also materializes typed rows (§4.7.5) so the digest carries
+    a real name/type/status index.
+    """
+    monkeypatch.setattr("app.services.context.retrieve", lambda *args, **kwargs: [])
     with Session(studio_engine) as session:
         brief = _artifact(session, novel_id, "brief")
         brief_v = snapshot(session, brief.id, "APPROVED-BRIEF", origin="agent")
@@ -278,81 +287,250 @@ def approved_db(studio_engine, novel_id, monkeypatch):
         plan = _artifact(session, novel_id, "plan")
         plan_v = snapshot(session, plan.id, "APPROVED-PLAN", origin="agent")
         _stage(session, novel_id, "story_design", 2, "approved", approved_version_id=plan_v.id)
+        session.add(Character(novel_id=novel_id, name="Kael", role="protagonist"))
+        session.add(Creature(novel_id=novel_id, name="Vorath"))
+        session.add(CanonRecord(novel_id=novel_id, owner_id=OWNER, record_type="place", name="Ash Court", content="A drowned palace.", status="approved"))
+        session.add(Chapter(novel_id=novel_id, chapter_number=1, title="The Crossing", pov="third_limited", tense="past", word_count_target=3000))
+        session.commit()
     return novel_id
 
 
-def test_world_and_cast_builder_gets_approved_brief(approved_db):
+def test_world_and_cast_builder_gets_the_digest_not_the_brief_body(approved_db):
+    """§4.8.2: the approved brief arrives folded into the digest, never inlined."""
     invoke, captured = _capture_invoke()
     tasks.world_and_cast_builder("propose the world", novel_id=approved_db, invoke=invoke)
-    assert captured["inputs"]["approved_brief"] == "APPROVED-BRIEF"
-    assert "approved_canon" not in captured["inputs"]
-    assert "approved_plan" not in captured["inputs"]
+    inputs = captured["inputs"]
+    assert "APPROVED-BRIEF" in inputs["context_digest"]
+    # The full-body inputs the old wiring passed are gone.
+    assert "approved_brief" not in inputs
+    assert "approved_canon" not in inputs
+    assert "approved_plan" not in inputs
+    # Canon bodies are not inlined either: only the name | type | status index.
+    assert "Kael | character | approved" in inputs["context_digest"]
+    assert "Ash Court | place | approved" in inputs["context_digest"]
+    assert "A drowned palace." not in inputs["context_digest"]
+    assert inputs["context_contract"]
 
 
-def test_story_architect_gets_approved_brief_and_canon(approved_db):
+def test_story_architect_digest_carries_the_plan_slots(approved_db):
     invoke, captured = _capture_invoke()
     tasks.story_architect("design the story", novel_id=approved_db, invoke=invoke)
-    assert captured["inputs"]["approved_brief"] == "APPROVED-BRIEF"
-    assert captured["inputs"]["approved_canon"] == "APPROVED-CANON"
-    assert "approved_plan" not in captured["inputs"]
+    digest = captured["inputs"]["context_digest"]
+    assert "APPROVED-BRIEF" in digest
+    assert "1 | The Crossing | third_limited | past | 3000" in digest
+    assert "APPROVED-CANON" not in digest  # the canon document body never inlines
+    assert "APPROVED-PLAN" not in digest  # nor the plan document body
 
 
-def test_drafting_partner_gets_all_approved_inputs(approved_db):
+def test_drafting_partner_gets_digest_retrieved_and_contract(approved_db, monkeypatch):
+    monkeypatch.setattr(
+        "app.services.context.retrieve",
+        lambda kind, query, novel_id, k=8, max_chars=1200: []
+        if kind != "magic"
+        else [
+            {
+                "id": "vec-1",
+                "text": "Ice magic costs a memory.",
+                "metadata": {"name": "Winter Rule", "type": "magic_rule", "status": "approved"},
+                "distance": 0.2,
+            }
+        ],
+    )
     invoke, captured = _capture_invoke()
     tasks.drafting_partner("write chapter one", novel_id=approved_db, mode="draft", invoke=invoke)
-    assert captured["inputs"]["approved_brief"] == "APPROVED-BRIEF"
-    assert captured["inputs"]["approved_canon"] == "APPROVED-CANON"
-    assert captured["inputs"]["approved_plan"] == "APPROVED-PLAN"
+    inputs = captured["inputs"]
+    assert "APPROVED-BRIEF" in inputs["context_digest"]
+    # Typed bodies arrive as clean records — no internal accounting keys.
+    assert inputs["retrieved_canon"] == [
+        {"name": "Winter Rule", "type": "magic_rule", "status": "approved", "text": "Ice magic costs a memory."}
+    ]
+    assert "do not re-ask" in inputs["context_contract"].lower()
+    assert "flag the conflict" in inputs["context_contract"].lower()
 
 
-def test_story_editor_gets_all_approved_inputs(approved_db):
+def test_story_editor_gets_digest_and_contract(approved_db):
     invoke, captured = _capture_invoke()
     tasks.story_editor("continuity pass", novel_id=approved_db, mode="continuity", invoke=invoke)
-    assert captured["inputs"]["approved_brief"] == "APPROVED-BRIEF"
-    assert captured["inputs"]["approved_canon"] == "APPROVED-CANON"
-    assert captured["inputs"]["approved_plan"] == "APPROVED-PLAN"
+    inputs = captured["inputs"]
+    assert "APPROVED-BRIEF" in inputs["context_digest"]
+    assert "Vorath | creature | approved" in inputs["context_digest"]
+    assert inputs["context_contract"]
+
+
+def test_publication_readiness_advisor_gets_the_compact_context(approved_db):
+    """D-T066-3 (REQ-045): stage 7 is downstream too — digest + contract, not a bare instruction.
+
+    Before the fix the advisor called ``run_agent`` directly with
+    ``{"instruction": ...}``, so it checked a publication package it could not see
+    and the run recorded a NULL ``input_manifest``.
+    """
+    assert "novel_id" in inspect.signature(tasks.publication_readiness_advisor).parameters
+
+    invoke, captured = _capture_invoke()
+    result = tasks.publication_readiness_advisor("what is missing before I query agents?", novel_id=approved_db, invoke=invoke)
+
+    inputs = captured["inputs"]
+    assert inputs["instruction"] == "what is missing before I query agents?"
+    # The established facts the checklist has to account for.
+    assert "APPROVED-BRIEF" in inputs["context_digest"]
+    assert "Kael | character | approved" in inputs["context_digest"]
+    assert "1 | The Crossing | third_limited | past | 3000" in inputs["context_digest"]
+    # The do-not-re-ask / flag-conflict contract is injected like every other run.
+    assert "do not re-ask" in inputs["context_contract"].lower()
+    assert "flag the conflict" in inputs["context_contract"].lower()
+    # Bodies are still never inlined, and no chapter was scoped to this run.
+    assert "A drowned palace." not in inputs["context_digest"]
+    assert "APPROVED-CANON" not in inputs["context_digest"]
+    assert "manuscript_context" not in inputs
+    # ``publication_preparation`` has no typed retrieval scope in
+    # ``context._RETRIEVAL_QUERIES``, so the empty block is omitted rather than sent.
+    assert "retrieved_canon" not in inputs
+    # The runner received the agent it claims to be running.
+    assert captured["manifest"]["agent_id"] == "publication_readiness_advisor"
+    assert captured["manifest"]["instruction"] == "what is missing before I query agents?"
+
+    # …and the assembled manifest travels back to the worker (§4.8.2).
+    manifest = result[tasks.INPUT_MANIFEST_KEY]
+    assert manifest["agent_id"] == "publication_readiness_advisor"
+    assert manifest["novel_id"] == approved_db
+    assert manifest["mode"] is None
+    assert manifest["chapter_id"] is None
+    assert {"brief", "canon", "plan"} <= {entry["kind"] for entry in manifest["artifacts"]}
+    assert manifest["tokens"]["digest"] == context.estimate_tokens(inputs["context_digest"])
+    assert manifest["total_tokens"] <= context.TOTAL_CAP_TOKENS
+    assert manifest["raw_qa_tokens"] == 0
+    assert context.manifest_is_json_safe(manifest)
+
+
+def test_publication_readiness_advisor_without_a_novel_sends_only_the_contract(monkeypatch):
+    """A novel-less advisor run degrades exactly like the other tasks (no ghost context)."""
+    monkeypatch.setattr("app.services.context.retrieve", lambda *args, **kwargs: [])
+    invoke, captured = _capture_invoke()
+    result = tasks.publication_readiness_advisor("generic route checklist", invoke=invoke)
+
+    inputs = captured["inputs"]
+    assert "context_digest" not in inputs
+    assert "retrieved_canon" not in inputs
+    assert "manuscript_context" not in inputs
+    assert inputs["context_contract"]
+    manifest = result[tasks.INPUT_MANIFEST_KEY]
+    assert manifest["novel_id"] is None
+    assert "only the instruction and the context contract" in manifest["exclusion_note"]
+
+
+def test_full_approved_bodies_are_never_inlined(approved_db, studio_engine):
+    """ADR-020: a huge approved canon/plan/brief cannot blow the assembled budget."""
+    with Session(studio_engine) as session:
+        canon = session.scalar(select(Artifact).where(Artifact.novel_id == approved_db, Artifact.kind == "canon"))
+        snapshot(session, canon.id, "canon body " * 20000, origin="agent")
+        plan = session.scalar(select(Artifact).where(Artifact.novel_id == approved_db, Artifact.kind == "plan"))
+        snapshot(session, plan.id, "plan body " * 20000, origin="agent")
+        brief = session.scalar(select(Artifact).where(Artifact.novel_id == approved_db, Artifact.kind == "brief"))
+        snapshot(session, brief.id, "brief body " * 20000, origin="agent")
+
+    invoke, captured = _capture_invoke()
+    tasks.story_editor("continuity pass", novel_id=approved_db, mode="continuity", invoke=invoke)
+    inputs = captured["inputs"]
+    assert "approved_brief" not in inputs
+    assert "approved_canon" not in inputs
+    assert "approved_plan" not in inputs
+    digest = inputs["context_digest"]
+    assert "canon body" not in digest
+    assert "plan body" not in digest
+    assert context.estimate_tokens(digest) <= context.DIGEST_CAP_TOKENS
+    manifest = context.build_context_manifest(approved_db, "story_editor", "continuity")["manifest"]
+    assert manifest["total_tokens"] <= context.TOTAL_CAP_TOKENS
+
+
+def test_full_approved_bodies_are_never_inlined(approved_db, studio_engine):
+    """ADR-020: a huge approved canon/plan/brief cannot blow the assembled budget."""
+    with Session(studio_engine) as session:
+        canon = session.scalar(select(Artifact).where(Artifact.novel_id == approved_db, Artifact.kind == "canon"))
+        snapshot(session, canon.id, "canon body " * 20000, origin="agent")
+        plan = session.scalar(select(Artifact).where(Artifact.novel_id == approved_db, Artifact.kind == "plan"))
+        snapshot(session, plan.id, "plan body " * 20000, origin="agent")
+        brief = session.scalar(select(Artifact).where(Artifact.novel_id == approved_db, Artifact.kind == "brief"))
+        snapshot(session, brief.id, "brief body " * 20000, origin="agent")
+
+    invoke, captured = _capture_invoke()
+    tasks.story_editor("continuity pass", novel_id=approved_db, mode="continuity", invoke=invoke)
+    inputs = captured["inputs"]
+    assert "approved_brief" not in inputs
+    assert "approved_canon" not in inputs
+    assert "approved_plan" not in inputs
+    digest = inputs["context_digest"]
+    assert "canon body" not in digest
+    assert "plan body" not in digest
+    # §4.5 rule 1 still decides *which* version feeds forward: the stage-pinned
+    # approved version, not the newer (unapproved) 120k-character snapshot.
+    assert "APPROVED-BRIEF" in digest
+    assert "brief body" not in digest
+    assert context.estimate_tokens(digest) <= context.DIGEST_CAP_TOKENS
+    manifest = context.build_context_manifest(approved_db, "story_editor", "continuity")["manifest"]
+    assert manifest["tokens"]["digest"] <= context.DIGEST_CAP_TOKENS
+    assert manifest["total_tokens"] <= context.TOTAL_CAP_TOKENS
+
+
+def test_run_records_the_assembled_manifest(approved_db):
+    """§4.8.2 item 6: the manifest travels back to the worker for AgentRun."""
+    invoke, captured = _capture_invoke()
+    result = tasks.story_architect("design the story", novel_id=approved_db, invoke=invoke)
+    manifest = result[tasks.INPUT_MANIFEST_KEY]
+    assert manifest["agent_id"] == "story_architect"
+    assert manifest["novel_id"] == approved_db
+    kinds = {entry["kind"] for entry in manifest["artifacts"]}
+    assert {"brief", "canon", "plan"} <= kinds
+    assert manifest["tokens"]["digest"] <= context.DIGEST_CAP_TOKENS
+    assert manifest["total_tokens"] <= context.TOTAL_CAP_TOKENS
+    assert manifest["raw_qa_tokens"] == 0
+    # The task's structured result is untouched by the manifest key.
+    assert captured["inputs"]["instruction"] == "design the story"
 
 
 def test_approved_inputs_omitted_without_novel_or_content(studio_engine, novel_id, monkeypatch):
-    """novel_id=None resolves nothing; empty artifacts omit the keys entirely."""
-    monkeypatch.setattr(tasks, "retrieve", lambda *args, **kwargs: [])
+    """novel_id=None sends no context; an un-populated novel sends almost none."""
+    monkeypatch.setattr("app.services.context.retrieve", lambda *args, **kwargs: [])
     invoke, captured = _capture_invoke()
     tasks.story_architect("plan", invoke=invoke)  # no novel_id
-    assert "approved_brief" not in captured["inputs"]
-    assert "approved_canon" not in captured["inputs"]
+    inputs = captured["inputs"]
+    assert "context_digest" not in inputs
+    assert "retrieved_canon" not in inputs
+    assert inputs["context_contract"]  # the no-re-ask contract is always injected
 
     invoke, captured = _capture_invoke()
-    tasks.story_architect("plan", novel_id=novel_id, invoke=invoke)  # nothing persisted yet
-    assert "approved_brief" not in captured["inputs"]
+    tasks.story_architect("plan", novel_id=novel_id, invoke=invoke)  # nothing accepted yet
+    inputs = captured["inputs"]
+    # No accepted artifacts and no retrieval hits: only the novel's own title is
+    # an established fact, and the empty blocks are omitted rather than sent as "".
+    assert "retrieved_canon" not in inputs
+    assert "manuscript_context" not in inputs
+    assert inputs["context_digest"] == "# Established brief\ntitle: Test Novel"
+
+    invoke, captured = _capture_invoke()
+    tasks.story_architect("plan", novel_id=9999, invoke=invoke)  # unknown/foreign novel
+    assert "context_digest" not in captured["inputs"]
 
 
-def test_accept_through_api_then_retrieve_in_next_agent(novel_id, studio_engine, monkeypatch):
-    """Full accept→persist→approve→retrieve loop through the real endpoints."""
-    monkeypatch.setattr(tasks, "retrieve", lambda *args, **kwargs: [])
-    created = client.post(f"/api/novels/{novel_id}/artifacts", json={"kind": "canon"})
+def test_accept_through_api_then_feeds_forward(approved_db, novel_id, studio_engine, monkeypatch):
+    """Full accept→persist→approve→compact-context loop through the real endpoints."""
+    monkeypatch.setattr("app.services.context.retrieve", lambda *args, **kwargs: [])
+    created = client.post(f"/api/novels/{novel_id}/artifacts", json={"kind": "review"})
     assert created.status_code == 201
     artifact_id = created.json()["id"]
     accepted = client.post(
         f"/api/artifacts/{artifact_id}/versions",
-        json={"content": "Accepted canon text", "origin": "agent", "approval_status": "provisional", "source_context": {"run_id": "r-1"}},
+        json={"content": "Accepted review text", "origin": "agent", "approval_status": "provisional", "source_context": {"run_id": "r-1"}},
     )
     assert accepted.status_code == 201
-    version_id = accepted.json()["id"]
-    with Session(studio_engine) as session:
-        stage = session.query(WorkflowStage).filter_by(novel_id=novel_id, stage_type="world_and_cast").first()
-        if stage is None:
-            stage = _stage(session, novel_id, "world_and_cast", 1, "approved", approved_version_id=version_id)
-        else:
-            stage.status = "approved"
-            stage.approved_version_id = version_id
-            session.commit()
+    assert accepted.json()["version_number"] == 1
 
     invoke, captured = _capture_invoke()
-    tasks.drafting_partner("continue", novel_id=novel_id, invoke=invoke)
-    assert captured["inputs"]["approved_canon"] == "Accepted canon text"
-    # Approved content, not instructions: it arrives as a plain data string.
-    assert isinstance(captured["inputs"]["approved_canon"], str)
-
+    tasks.drafting_partner("continue", novel_id=approved_db, invoke=invoke)
+    inputs = captured["inputs"]
+    # Approved upstream facts are still there (brief in the digest), and the
+    # accepted review document is *not* a downstream feed (§4.5 table).
+    assert "APPROVED-BRIEF" in inputs["context_digest"]
+    assert "Accepted review text" not in inputs["context_digest"]
 
 # ---------------------------------------------------------------------------
 # ADR-012 approve→approved_version_id wiring (§4.5 step 2, closes the loop)

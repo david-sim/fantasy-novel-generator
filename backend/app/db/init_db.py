@@ -81,6 +81,23 @@ def _run_column_migrations() -> None:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE novel ADD COLUMN series_id INTEGER"))
 
+    # v0.6 additive columns (ADR-020/ADR-021, docs/ARCHITECTURE.md §4.8.2-4.8.3):
+    # the author's change note on a version, and the assembled context manifest
+    # on a run. Both nullable — historical rows keep NULL and are never rewritten.
+    if "artifact_version" in inspector.get_table_names():
+        version_columns = {col["name"] for col in inspector.get_columns("artifact_version")}
+        if "change_summary" not in version_columns:
+            logger.info("Migrating 'artifact_version' table: adding 'change_summary' column.")
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE artifact_version ADD COLUMN change_summary TEXT"))
+
+    if "agent_run" in inspector.get_table_names():
+        run_columns = {col["name"] for col in inspector.get_columns("agent_run")}
+        if "input_manifest" not in run_columns:
+            logger.info("Migrating 'agent_run' table: adding 'input_manifest' column.")
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE agent_run ADD COLUMN input_manifest JSON"))
+
 
 def init_db() -> None:
     """Create all tables defined in Base.metadata if they do not already exist."""

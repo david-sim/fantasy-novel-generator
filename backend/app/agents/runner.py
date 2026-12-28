@@ -33,7 +33,13 @@ def build_system_prompt(agent_id: str, mode: str | None = None, prose_config: di
     return "\n".join(rules) + "\n\n" + template
 
 
-def build_context_manifest(agent_id: str, instruction: str, selected_text: str | None = None, retrieved_canon: dict[str, Any] | None = None, prose_config: dict[str, Any] | None = None, exclusions: list[str] | None = None) -> dict:
+def build_run_manifest(agent_id: str, instruction: str, selected_text: str | None = None, retrieved_canon: dict[str, Any] | None = None, prose_config: dict[str, Any] | None = None, exclusions: list[str] | None = None) -> dict:
+    """Per-call provider payload manifest (what the runner handed to the model).
+
+    Not to be confused with the author-visible *assembled context* manifest of
+    ADR-020 (`app.services.context.build_context_manifest`), which is persisted
+    on ``AgentRun.input_manifest``.
+    """
     manifest: dict[str, Any] = {"agent_id": agent_id, "instruction": instruction}
     if selected_text:
         manifest["selected_text"] = selected_text
@@ -49,7 +55,7 @@ def build_context_manifest(agent_id: str, instruction: str, selected_text: str |
 def run_agent(agent_id: str, inputs: dict[str, Any], *, invoke: Callable[[dict], dict] | None = None, mode: str | None = None, prose_config: dict[str, Any] | None = None) -> dict:
     agent = get_agent(agent_id)
     system_prompt = build_system_prompt(agent_id, mode, prose_config)
-    manifest = build_context_manifest(
+    manifest = build_run_manifest(
         agent_id,
         instruction=str(inputs.get("instruction", "")),
         selected_text=inputs.get("selected_text"),

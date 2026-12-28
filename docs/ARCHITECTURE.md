@@ -1,11 +1,13 @@
 # Fantasy Novel Writing Studio — Architecture
 
 **Status:** Draft for architecture
-**Version:** 0.5
+**Version:** 0.6
 **Date:** 2026-12-28
 **Product name:** Fantasy Novel Writing Studio (working title)
 **Related requirements:** [`REQUIREMENTS.md`](REQUIREMENTS.md), [`DESIGN_SPEC.md`](DESIGN_SPEC.md)
 
+> **Change (v0.6):** added §4.8 (cross-stage memory fold contract; server-side compact-context assembly `build_context_manifest` with the NFR-014 token budgets, typed top-K retrieval, no-raw-Q/A invariant, the do-not-re-ask / flag-conflict contract, the context manifest, and graceful truncation with an author-visible exclusion note; editable + versioned outputs as new immutable `ArtifactVersion` rows with `change_summary` and `edited_from`/`restored_from` provenance plus the owning-stage `needs_review` flag; the World & Cast overview on `world_and_cast` stage selection) plus ADR-019–ADR-022 and the extended definition-of-done item (iv) for REQ-044–REQ-049 and NFR-014–NFR-015.
+>
 > **Change (v0.5):** added §4.7.7 (shadcn/ui component mapping for the UX redesign — copy-in components over Radix + Tailwind) and ADR-018 (adopt shadcn/ui; rationale, dependency model, rejected alternatives) for REQ-037/REQ-043.
 >
 > **Change (v0.3):** added §4.5 (artifact `kind` contract and accept→persist→retrieve wiring for REQ-029/REQ-033/REQ-036), §6.1 (output-schema strict-mode contract and lint, ADR-011), the standing architect definition-of-done checklist (§9), and ADR-011/ADR-012.
@@ -409,6 +411,112 @@ The shell and controls of §4.7.1–§4.7.5 are realized with **shadcn/ui** — 
 
 **Dependency model (no paid/security change).** The copy-in components add a small set of MIT-licensed, client-side-only open-source runtime dependencies — `radix-ui/*` (primitives), `class-variance-authority`, `clsx`, `tailwind-merge`, and `lucide-react` (icons). None of these touch a provider data path or alter the auth/threat model (§5): content rendering and XSS/escaping rules are unchanged, and all component behavior is client-side (the FastAPI surface, Supabase auth, and any AI provider are unaffected). Rationale, rejected alternatives, and status are recorded in ADR-018.
 
+### 4.8 Cross-stage memory, compact context, editable versioned outputs, and World & Cast overview (REQ-044–REQ-049, NFR-014–NFR-015)
+
+This section fixes the four v0.4 amendments (§4.4 of `REQUIREMENTS.md`): the **fold** of clarification answers into the accepted artifacts (REQ-044), **compact token-budgeted downstream context** with a no-re-ask contract and a surfaced context manifest (REQ-045, NFR-014/015), **editable + versioned** accepted outputs (REQ-046–REQ-048), and the **World & Cast overview** on stage selection (REQ-049). They refine — never replace — the accept→persist→retrieve contract (§4.5) and the versioning contract (REQ-009, `versioning.py`). ADR-019–ADR-022 record the decisions; item (iv) of §9 extends the standing definition of done.
+
+#### 4.8.1 Fold contract — answers land in the accepted artifacts, never a Q/A store (REQ-044)
+
+**Decision.** Accepting a candidate **versions the folded content** — the candidate whose fields already incorporate the author's answers — rather than storing a raw Q/A list beside it. There is **no separate Q/A artifact kind** added to `ARTIFACT_KINDS` and no Q/A table: the raw clarification transcript lives only in run history (`AgentRun` result/instruction, REQ-026) and is never a downstream retrieval source. The server does **not** mechanically splice literal `Q:/A:` text into artifact content (that would pollute the brief/canon/plan with a transcript and defeat the compact-context goal); the agent's returned candidate *is* the fold, produced under the no-re-ask contract (§4.8.2).
+
+**Where answers land** (the exact fold contract, per stage/agent):
+
+| Stage/agent | Answers given via | Fold into | Where in the artifact's content |
+|---|---|---|---|
+| `brief_coach` | clarifying questions (premise, audience, subgenre/setting, time period, tone, viewpoint, theme, scope, constraints, ending direction, open questions) | `brief` artifact (kind `brief`) | the brief candidate's fields — the accepted `brief` version content (each answered field becomes the field's value) |
+| `world_and_cast_builder` | per-record open questions (type, motivation, relationships, rules, open-question resolutions) | `canon` artifact (kind `canon`) **and** its typed `Character`/`Creature`/`CanonRecord` rows | the record's `content` + typed fields, materialized by `materialize_canon_records` (§4.7.5) |
+| `story_architect` | structure questions (series direction, central question/ending, outline/chapter-grid choices) | `plan` artifact (kind `plan`) **and** materialized `Chapter` slots | the plan document fields (`series_direction`, `book_question`, `book_ending`, `outline`/`chapter_grid` entries), materialized by `materialize_plan_slots` (§4.7.4) |
+
+**Provenance.** An accepted candidate writes `origin=agent`, `approval_status=provisional`, `source_context={run_id, stage_type}` (unchanged §4.5). When the author edits the folded content in via the pencil affordance (§4.8.3), the write is `origin=writer` with `source_context={edited_from, stage_type}` and a `change_summary`. Approving the stage pins the folded version as the approved version (`approved_version_id`, REQ-032), which is the single source downstream retrieval resolves (`get_approved_artifact`, §4.5).
+
+**Durability boundary.** Answers only become durable at **Accept**. Unaccepted answers persist only as run history and are discarded when the session ends (REQ-026). Accepting a later candidate that omits an answer is an author choice; the fold is "as reflected by the accepted candidate."
+
+**No new store / no new API.** The fold rides entirely on the existing accept→persist (`create_version` → `snapshot`, §4.5) plus accept-time materialization (§4.7.4/4.7.5). Verification asserts **no** `qa`/`qa_history` artifact kind or table is created as a retrieval source (REQ-044).
+
+#### 4.8.2 Compact context assembly — `build_context_manifest` (REQ-045, NFR-014/015)
+
+Downstream runs receive a **bounded, typed digest** of established facts, never the raw Q/A history and never an unbounded artifact dump. A new server-side assembler is the single enforcement point, called by the worker **before** the provider call.
+
+**Module (design-only).** `app/services/context.py → build_context_manifest(novel_id, agent_id, mode, chapter_id) -> AssembledContext`, returning:
+
+```text
+AssembledContext:
+  digest: str                    # established-facts digest (priority 1)
+  retrieved: list[CanonBody]     # typed top-K canon bodies (priority 2)
+  chapter: str | None            # selected chapter content (priority 3)
+  manifest: ContextManifest      # versions + included/truncated/excluded + tokens
+  exclusion_note: str | None     # author-visible note when truncation occurred
+```
+
+**Budgets (server-side constants/config, not client-supplied — NFR-014 defaults):**
+
+| Block | Budget |
+|---|---|
+| compact **digest** | target ≤2,000 tokens; hard cap 4,000 tokens |
+| **retrieved** canon bodies | top-K, `K=8` default; digest + retrieved hard cap ≤8,000 tokens |
+| **selected chapter** (draft/review) | hard cap ≤8,000 tokens (excerpt/summary for long chapters) |
+| **total assembled context** | hard cap ≤16,000 tokens (+ system prompt + author instruction/selected text, themselves bounded per NFR-007) |
+
+**Digest composition** (single source of truth for "established facts", always assembled first):
+
+1. **Brief fields** — the approved/current `brief` version rendered as compact `field: value` lines (non-empty fields only; each value truncated to a per-field char cap).
+2. **Canon index** — one `name | type | status` line per record read from the materialized typed stores (`Character` + `Creature` + `CanonRecord`, the same source as §4.7.5 and the overview), **not** record bodies.
+3. **Plan structure/slots** — `chapter_number | title | pov | tense | word_count_target` per materialized `Chapter` slot (no prose).
+
+**Retrieved canon bodies** — typed retrieval (`app/agents/retrieval.py` `retrieve`, owner/project-filtered `LoreEmbedding` per NFR-006), top-K=8 in similarity order, each body truncated so digest+retrieved ≤8,000. For a large canon the digest names *all* records while retrieval supplies only the top-K task-relevant bodies (§4.4.1).
+
+**Token accounting.** A deterministic estimator `estimate_tokens(text) ≈ ceil(chars/4)` drives the budget; the manifest records estimator counts and headroom, while the *actual* provider tokens are recorded in the usage ledger (REQ-021/026).
+
+**No-raw-Q/A invariant.** The assembler reads only artifacts, typed records, chapter content, and novel fields — it has no input path to the clarification transcript. Verification asserts raw-Q/A tokens = 0 in the assembled context (REQ-045/NFR-014).
+
+**Do-not-re-ask / flag-conflict contract (data, config).** A versioned `context_contract` string in `prompts.json` (loaded via the prompts loader, ADR-009) is injected as a run input on every downstream run:
+
+> Do not re-ask questions whose answers are already established in the supplied context (brief fields, canon records, plan structure). You may ask genuinely open questions. If the supplied context conflicts with the new instruction, flag the conflict instead of silently choosing one (REQ-014).
+
+This applies to *established* facts only — it never suppresses the clarification agents' own open questions (§4.4.1).
+
+**Context manifest (extends REQ-026).** `AgentRun` gains an additive `input_manifest` JSON column. The manifest records: the artifact **versions** used (kind + version_number + origin + approval_status); per-block **token counts**; **included** records (name/type/status); **truncated** records (name, from/to, reason); **excluded** records (name, reason); `total_tokens` vs `cap_tokens`; a `degraded` flag; and the author-visible `exclusion_note`. `GET /api/agent-runs/{id}` returns the manifest so the panel can surface it (§3.20).
+
+**Graceful truncation (NFR-015).** When the cap would be exceeded, drop/truncate in priority order **digest → retrieved (lowest relevance first) → manuscript excerpt**. The digest is **never silently dropped entirely**. Truncation is not an error: the run proceeds and the manifest/exclusion note name what was excluded (e.g. "3 canon records excluded and Chapter 3 truncated to fit the context budget."). Provider failure (timeout/429/5xx) or malformed output marks the run failed/retryable without mutating any accepted artifact (REQ-033), without leaking secrets/manuscript text to logs (NFR-008), and idempotently (no duplicate charges or candidates, NFR-011).
+
+**Wiring change (replaces full-body inlining).** `tasks.*` currently passes *full* approved artifact bodies via `_approved_context` and unbounded `retrieved_canon` (`k=5`, `max_chars=700`). Those are **replaced** by `build_context_manifest`: each task passes `digest` + `retrieved` + `chapter` (+ `context_contract`) as its inputs, so a large canon/brief/plan can never blow the 16k cap. `propose.py` (§4.7.2) is unchanged — it already names, not inlines, the artifacts.
+
+#### 4.8.3 Editable + versioned outputs (REQ-046–REQ-048)
+
+Every accepted stage output — `brief`, `canon`, `plan`, `review`, `checklist`, `final_review` — is editable after acceptance, and every content change is a **new immutable `ArtifactVersion` row**, never an in-place mutation (REQ-009).
+
+**Schema deltas (additive).**
+
+- `ArtifactVersion.change_summary: Text | None` — human change note ("Expanded tone and viewpoint; tightened theme."). Additive nullable column.
+- `VersionCreate.change_summary: str | None` and `snapshot(..., change_summary=None)` accept it; the existing `POST /artifacts/{id}/versions` and `restore_version` gain the field.
+- `source_context` carries `{edited_from: <version_number>, stage_type}` for edits and `{restored_from: <version_number>}` for restores (restore already does the latter).
+
+**Save-edit path (reuses existing endpoints).** The pencil/edit affordance opens a form seeded with the current accepted content; Save calls `POST /artifacts/{id}/versions` with `{content, origin: "writer", approval_status: "provisional", source_context: {edited_from: N, stage_type}, change_summary}`. `snapshot` increments `version_number` and leaves every prior row byte-identical (the `UniqueConstraint(artifact_id, version_number)` and append-only `snapshot` already enforce this; the design adds a guard that **no** endpoint updates `ArtifactVersion.content` in place).
+
+**Approved-stage edit → `needs_review` (refines `mark_needs_review`).** A new `flag_edit_dependencies(session, novel_id, stage_type)` (extends `app/services/versioning.py`):
+
+1. If the edited artifact's **owning** stage (`KIND_OWNING_STAGES`) is `approved`, set it to `needs_review` (the current `mark_needs_review` only walks *later* stages — this corrects that gap, REQ-047).
+2. Mark every later `approved` stage `needs_review` (unchanged REQ-027).
+3. Never rewrite dependent artifacts — only their stage flags.
+
+Re-approving pins the new version (`approved_version_id`, REQ-032).
+
+**Review + restore.** `GET /artifacts/{id}/versions` already returns `content` + `source_context`; the panel renders a read-only diff between any two versions (§3.19). Restore is the existing `POST /artifacts/{id}/versions/{version_number}/restore` → `restore_version` (origin `writer`, `source_context={restored_from}`), which copies the chosen content into a **new** version and never rewrites the historical row (REQ-048).
+
+**Canon / typed-record boundary.** The pencil on the `canon` output edits the canon **document** (new version + idempotent re-materialization via `materialize_canon_records`). The navigable typed records (`Character`/`Creature`/`CanonRecord`, §4.7.5) remain editable through their CRUD views (REQ-042/043); in this release per-record CRUD edits do **not** independently bump the `canon` artifact version — the canon document is the versioned downstream-feed container, re-materialized on document accept/edit. (Tightening per-record versioning is additive later.)
+
+#### 4.8.4 World & Cast overview on stage selection (REQ-049)
+
+Selecting the `world_and_cast` stage renders, in the center panel, a **World & Cast overview** of all accepted canon records **in addition to** the `world_and_cast_builder` agent panel (§4.7.2, REQ-029/039) — not instead of it. The overview lists three blocks — **Characters**, **Creatures**, and **World & Cast** (canon records grouped by `record_type`) — each row showing **name / type / status / content preview**, with every row a link to its detail view (`?section=character:{id}` | `creature:{id}` | `canon:{id}`, REQ-037/042). Data comes from the single `GET /novels/{id}` detail (`characters`/`creatures`/`canon_records`), already fetched by the shell; rendering the overview or selecting a row **never** starts a run (no agent-runs POST, REQ-031). With no records the overview shows the REQ-043 empty states. ADR-022 records the placement.
+
+#### 4.8.5 Verification plan (REQ-044–REQ-049, NFR-014/015)
+
+- **Fold (REQ-044):** answer a Brief Coach question → accept → reload → assert the answer is present in the accepted `brief` version and the stage stays `in_progress`; repeat for a world/cast open question (assert presence in the `canon` document + the materialized typed record) and a Story Architect structure answer (assert presence in the `plan` document + the materialized slot); assert **no** `qa`/`qa_history` artifact kind or table exists as a retrieval source; assert the raw transcript is absent from any downstream input.
+- **Compact context (REQ-045, NFR-014):** seed a large canon (≈50 records) + a multi-turn Q/A history; assemble for `story_architect`/`drafting_partner` and assert (a) digest ≤2,000 target (canon as name/type/status index, not bodies), (b) retrieved ≤K=8 records, (c) total assembled ≤16,000 tokens, (d) raw-Q/A tokens = 0, (e) the `context_contract` (no-re-ask + flag-conflict) is present; assert the usage ledger carries input/output/cached tokens + cost; config review confirms caps are server-side.
+- **Truncation + fault injection (NFR-015):** an oversized canon forces truncation — assert the digest survives, retrieved bodies reduce to budget, the manifest lists excluded/truncated records with an author-visible note; simulated provider timeout/429/5xx/malformed output — assert a safe failed/retryable run, no accepted artifact changed, no secret/manuscript in logs, no duplicate ledger entry on retry.
+- **Edit/versioning (REQ-046–048):** for each output kind, assert a pencil/edit control is present and opens a form seeded with current content; save → vN+1 exists with `origin=writer`, `source_context.edited_from` naming the prior version, and a `change_summary`; prior rows byte-identical (query all versions); no PATCH-content path mutates a version in place; edit an approved stage → the owning stage and dependents are `needs_review` without rewriting; version history lists all versions with origin/timestamp/change_summary, a diff renders, and restore copies the chosen version into a new row (REQ-048).
+- **Overview (REQ-049):** author a project with ≥1 character, ≥1 creature, ≥1 other canon record; select `world_and_cast` → the center shows the three lists with name/type/status/preview and detail-view links **and** the `world_and_cast_builder` Propose/Start controls; empty-state check on a fresh novel; selecting the stage/overview creates **zero** runs.
+
 ## 5. Auth and threat model
 
 **Authentication:** Supabase session JWT verified server-side in `backend/app/core/auth.py`; the `sub` claim becomes the ownership scope for every entity, vector query, job, and object download. Credentials stay server-side.
@@ -500,6 +608,10 @@ From `DESIGN_SPEC.md` §10, plus the prompt-config ADR:
 | ADR-016 | **Approve gating is a server-side `stage_ready` predicate** (`app/services/stages_readiness.py`) called by the approve endpoint **before** `approve_stage`, returning `409` + a named missing-artifact message when the expected artifact (§4.3.1) is absent; `GET /stages` exposes `approve_ready`/`approve_blocker` per stage for button state + pre-approve visibility; `review` provenance is stage-tagged (`source_context.stage_type`) so the two `story_editor` stages gate independently. | Enforces REQ-038/032 server-side (a crafted request is refused, not just a disabled button), provides pre-approve visibility (REQ-042), and keeps the two-shared-`review` stages honest (REQ-035). Rejected: frontend-only disabled button (bypassable), and a single shared `review`-exists check (would let `structural_review` approval satisfy `editorial_passes`). |
 | ADR-017 | **Section selection lives in the `?section=` URL query**, owned by the client `NovelStudioShell` via `useRouter`/`useSearchParams`, with the server component choosing the initial default section. | Satisfies reload persistence + deep-linking (REQ-042/037) without client-side storage and keeps center-panel selection shallow (no re-render). Rejected: pure `useState` (loses selection on reload), per-section nested routes (heavier, duplicates the shell). |
 | ADR-018 | **Adopt shadcn/ui** (Radix UI primitives + Tailwind CSS + copy-in components) as the Story Studio component system for the REQ-037–REQ-043 redesign, vendored under `frontend/components/ui/`; the existing Next.js App Router + Tailwind stack is unchanged. | Native fit for Next.js + Tailwind (components are React/TSX with `"use client"` only where interactive, styled with Tailwind + CSS variables); **copy-in ownability** (we own and version the component source — no lock-in, trivially extensible); **accessibility from Radix** (WAI-ARIA, keyboard navigation, focus management → supports WCAG 2.2 AA, NFR-009); the **`Sidebar` block matches the two-panel IA** directly (ADR-017). Dependency model: copy-in source plus small MIT-licensed, client-side-only runtime deps (`radix-ui/*`, `class-variance-authority`, `clsx`, `tailwind-merge`, `lucide-react`) — no paid license, no provider data path, no security-posture change (§4.7.7). Rejected: **MUI / Ant Design** (CSS-in-JS + theming clash with Tailwind; large opinionated bundles and a look that fights the studio design), **Chakra** (different theming model; heavy re-skin), and **Radix-only** (no Sidebar/layout blocks — would still require hand-building the layout primitives we are trying to avoid). Status: Accepted (user-approved). |
+| ADR-019 | **Fold contract (REQ-044):** Accept versions the *folded* candidate content (the answers already incorporated into the brief/canon/plan fields), not a raw Q/A list; no `qa`/`qa_history` artifact kind or table is added; the raw transcript lives only in run history and is never a downstream retrieval source. Provenance: `agent` for accepted candidates, `writer` for author edits (§4.8.1). | Keeps accepted artifacts as clean, compact content (the downstream compact-context goal) while making the answers durable and visible after reload (REQ-042/044). Rejected: a separate Q/A store that downstream agents re-read raw (re-pollutes prompts with a transcript, violates REQ-045/NFR-014), and server-side mechanical splicing of `Q:/A:` text into artifacts (pollutes content, defeats the digest). |
+| ADR-020 | **Compact context assembly (REQ-045, NFR-014/015):** a single server-side `build_context_manifest(novel_id, agent_id, mode, chapter_id)` produces a bounded digest (brief fields + canon name/type/status index + plan slots, ≤2k target/4k cap) + typed top-K=8 retrieved canon bodies (digest+bodies ≤8k) + selected chapter (≤8k) with a 16k total cap; it enforces budgets before the provider call, drops raw Q/A entirely, injects a versioned no-re-ask/flag-conflict `context_contract`, and returns a manifest (versions + included/truncated/excluded + token counts) surfaced to the author. Truncation priority is digest → retrieved → manuscript, with the digest never silently dropped and an author-visible exclusion note. | Replaces the current full-body `_approved_context` + unbounded `retrieved_canon` inlining in `tasks.py`, which could exceed the 16k budget with a large canon. One server-side enforcement point keeps the budget testable and non-client-supplied (NFR-014), and the manifest satisfies the REQ-026 context-metadata extension + the NFR-015 author-visible degradation note. Rejected: inlining full artifacts (budget breach), client-side assembly (bypassable, untrusted), and silent overflow/failure (violates NFR-015). |
+| ADR-021 | **Edit-as-new-version (REQ-046–048):** every accepted output is editable via a pencil affordance seeded with current content; Save writes a **new** `ArtifactVersion` (`origin=writer`, `source_context.edited_from`, `change_summary`) through the existing `create_version`/`snapshot`; no endpoint mutates a version's `content` in place. `flag_edit_dependencies` marks the owning stage (if `approved`) and later `approved` stages `needs_review` (correcting `mark_needs_review`, which only walked later stages). Review/diff and restore-as-new-version reuse the existing versions list + `restore_version`. | Makes REQ-008/009 concrete for every stage output: history is immutable, provenance explicit, and an approved-stage edit correctly flags the owning stage and dependents (REQ-027/047). Rejected: in-place mutation (breaks REQ-009/047 immutability) and overwriting the current version without flagging dependents (silent staleness, REQ-027). |
+| ADR-022 | **World & Cast overview placement (REQ-049):** selecting `world_and_cast` renders a canon overview (Characters / Creatures / World & Cast records, name/type/status/preview, links to detail views) in the center panel **in addition to** the `world_and_cast_builder` agent panel — the stage workbench keeps its Propose/Start controls and the overview summarizes accepted canon above them. Reads from the already-fetched novel detail; zero runs on selection. | Satisfies REQ-049's "in addition to, not instead of" without a new route or data source, and keeps the agent reachable from the same selection (REQ-029/039). Rejected: replacing the agent panel with a read-only overview (hides the agent, violates REQ-029/039) and a separate overview section/nav entry (duplicates the existing World & Cast section, §4.7.1). |
 
 ## 8. Open architecture gates
 
@@ -545,5 +657,13 @@ For every agent in `prompts.json`:
 - [ ] Approve gating is server-side: each of the 8 stages returns 409 with a named missing-artifact message before the artifact exists, then Approve succeeds after; `editorial_passes` is not satisfied by `structural_review` findings (REQ-038/032/035); `GET /stages` reports `approve_ready`/`approve_blocker`.
 - [ ] Chapter slots: accepting a plan materializes ≥1 ordered slot; drafting chapter 2 inserts only into chapter 2; `story_editor` on chapter 1 is chapter-1-scoped and mutates no manuscript; manual chapter edits persist after reload (REQ-040/041/033).
 - [ ] Visibility + empty states: accepted canon/characters/creatures appear in their left-nav sections and open in the center after reload; empty sections show empty-state copy without displacing the center; manual create of a chapter slot/character/creature/canon record persists (REQ-042/043).
+
+### (iv) Cross-stage memory, compact context, edit/versioning, and overview (REQ-044–REQ-049, NFR-014/015, v0.6)
+
+- [ ] Fold (REQ-044): answered clarification content is present in the accepted `brief`/`canon`/`plan` version after reload, the stage stays `in_progress` on Accept, provenance is `agent` (accept) / `writer` (edit), and **no** `qa`/`qa_history` artifact kind or table exists as a retrieval source; the raw transcript is absent from downstream inputs.
+- [ ] Compact context (REQ-045/NFR-014): `build_context_manifest` produces a digest ≤2,000 target (canon as a name/type/status index, not bodies), typed retrieval top-K=8 (digest+retrieved ≤8,000), selected chapter ≤8,000, total ≤16,000, and raw-Q/A tokens = 0; the `context_contract` (no-re-ask + flag-conflict) is injected; the usage ledger records input/output/cached tokens + cost; caps are server-side.
+- [ ] Manifest + degradation (REQ-045/NFR-015): the run's `input_manifest` records versions + included/truncated/excluded + token counts and is surfaced via `GET /agent-runs/{id}`; oversized context truncates in digest → retrieved → manuscript priority with the digest preserved and an author-visible exclusion note; provider failure reaches a safe retryable state without mutation, log leakage, or duplicate charges.
+- [ ] Edit/versioning (REQ-046–048): a pencil/edit control opens a form seeded with current content on every output; save writes a new `writer` version with `edited_from`/`change_summary`, prior rows byte-identical, no in-place mutation; editing an approved stage flags the owning stage and dependents `needs_review`; version history lists versions with diff and restore-as-new-version.
+- [ ] Overview (REQ-049): selecting `world_and_cast` shows the three-list canon overview (name/type/status/preview + detail links) **and** the `world_and_cast_builder` Propose/Start controls; empty states on a fresh novel; zero runs on selection.
 
 Each item records its evidence via `harness_task add_evidence` (kind `audit`, verdict PASS) before the architecture task is marked complete.

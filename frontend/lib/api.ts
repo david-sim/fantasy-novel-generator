@@ -234,6 +234,177 @@ export interface AgentRunStatusResponse {
   /** Agent output object on success (shape varies per agent), else null. */
   result: Record<string, unknown> | null;
   error_message: string | null;
+  /**
+   * Additive from the compact-context contract (DESIGN_SPEC §3.20,
+   * ARCHITECTURE §4.8.2, UI-ADR-13): the run's context manifest — versions
+   * used, included/truncated/excluded records, per-block + total token
+   * counts, the `degraded` flag and the author-visible `exclusion_note`.
+   * Servers that predate the change omit it; every consumer must treat it
+   * as optional and render the disclosure only when present.
+   */
+  input_manifest?: Record<string, unknown> | null;
+}
+
+/**
+ * One rendered line-group of the surfaced context manifest (UI-ADR-13 /
+ * REQ-045). The raw manifest shape comes from the server's
+ * `build_context_manifest` and may vary, so everything is normalized to
+ * text lines through `normalizeContextManifest` — content stays untrusted
+ * data at render (React text nodes, never HTML).
+ */
+export interface ContextManifestView {
+  /** Versions used, e.g. "brief v3 · agent · approved". */
+  versions: string[];
+  /** Included records, e.g. "Mara — character — approved". */
+  included: string[];
+  /** Truncated records, e.g. "Chapter 3 — 9,200 → 6,000 tokens (budget)". */
+  truncated: string[];
+  /** Excluded records, e.g. "Ferry Ledger — over the canon retrieval cap". */
+  excluded: string[];
+  /** Per-block estimated token counts, e.g. {label: "digest", value: "1,840"}. */
+  blockTokens: { label: string; value: string }[];
+  /** "12,480 of 16,000 est. tokens" summary line, null when unreported. */
+  tokenSummary: string | null;
+  /** True when the run ran with trimmed/excluded context (NFR-015). */
+  degraded: boolean;
+  /** Author-visible note naming what was excluded/truncated. */
+  exclusionNote: string | null;
+  /** The injected no-re-ask / flag-conflict contract text, when served. */
+  contract: string | null;
+}
+
+function manifestRecords(manifest: Record<string, unknown>, keys: readonly string[]): Record<string, unknown>[] {
+  for (const key of keys) {
+    const value = manifest[key];
+    if (Array.isArray(value) || (value && typeof value === "object") || typeof value === "string") {
+      const records = toEditorRecords(value);
+      if (records.length > 0) return records;
+    }
+  }
+  return [];
+}
+
+function formatTokenCount(value: unknown): string | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value.toLocaleString("en-US");
+  const text = stringifyRunMetadata(value);
+  return text || null;
+}
+
+/** One manifest record rendered as `name — extra parts` (skipping blanks). */
+function manifestLine(record: Record<string, unknown>, keys: readonly string[]): string | null {
+  const parts = keys
+    .map((key) => {
+      const value = stringifyRunMetadata(record[key]);
+      return value || null;
+    })
+    .filter((part): part is string => part !== null);
+  return parts.length > 0 ? parts.join(" — ") : null;
+}
+
+/**
+ * Normalize a served `input_manifest` into renderable text (UI-ADR-13).
+ * Tolerant by design, like the per-agent normalizers: missing blocks become
+ * empty lists, records may be strings or objects, key spellings vary, and a
+ * manifest with nothing renderable returns null so the disclosure hides
+ * entirely rather than showing an empty box.
+ */
+export function normalizeContextManifest(
+  manifest: Record<string, unknown> | null | undefined
+): ContextManifestView | null {
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return null;
+
+  const versions = manifestRecords(manifest, ["versions", "artifact_versions"])
+    .map((record) =>
+      manifestLine(record, [
+        "kind",
+        "version_number",
+        "version",
+        "origin",
+        "approval_status",
+        "status",
+        "text",
+      ])
+    )
+    .filter((line): line is string => Boolean(line))
+    .map((line) => line.replace(/^(.+?) — (\d+) —/, "$1 v$2 —"));
+
+  const included = manifestRecords(manifest, ["included", "included_records"])
+    .map((record) => manifestLine(record, ["name", "type", "record_type", "status", "text"]))
+    .filter((line): line is string => Boolean(line));
+
+  const truncated = manifestRecords(manifest, ["truncated", "truncated_records"])
+    .map((record) => {
+      const name =
+        readRecordText(record, ["name", "label", "title", "text"]) ?? "Record";
+      const from = formatTokenCount(record.from ?? record.from_tokens ?? record.original_tokens);
+      const to = formatTokenCount(record.to ?? record.to_tokens ?? record.truncated_tokens);
+      const reason = readRecordText(record, ["reason", "why", "note"]);
+      const parts = [name];
+      if (from || to) parts.push(`${from ?? "?"} → ${to ?? "?"} tokens`);
+      if (reason) parts.push(reason);
+      return parts.join(" — ");
+    });
+
+  const excluded = manifestRecords(manifest, ["excluded", "excluded_records"])
+    .map((record) => {
+      const name =
+        readRecordText(record, ["name", "label", "title", "text"]) ?? "Record";
+      const reason = readRecordText(record, ["reason", "why", "note"]);
+      return reason ? `${name} — ${reason}` : name;
+    });
+
+  const tokenSource =
+    (manifest.token_counts && typeof manifest.token_counts === "object" && !Array.isArray(manifest.token_counts)
+      ? (manifest.token_counts as Record<string, unknown>)
+      : null) ??
+    (manifest.blocks && typeof manifest.blocks === "object" && !Array.isArray(manifest.blocks)
+      ? (manifest.blocks as Record<string, unknown>)
+      : null) ??
+    (manifest.block_tokens && typeof manifest.block_tokens === "object" && !Array.isArray(manifest.block_tokens)
+      ? (manifest.block_tokens as Record<string, unknown>)
+      : null);
+  const blockTokens = Object.entries(tokenSource ?? {})
+    .map(([key, value]) => ({
+      label: humanizeIdentifier(key),
+      value: formatTokenCount(value) ?? stringifyRunMetadata(value) ?? "",
+    }))
+    .filter((entry) => entry.value !== "");
+
+  const total = formatTokenCount(manifest.total_tokens ?? manifest.total);
+  const cap = formatTokenCount(manifest.cap_tokens ?? manifest.cap ?? manifest.budget_tokens);
+  const tokenSummary =
+    total && cap
+      ? `${total} of ${cap} est. tokens`
+      : total
+        ? `${total} est. tokens used`
+        : null;
+
+  const exclusionNote = readRecordText(manifest, ["exclusion_note", "excluded_note", "note"]);
+  const contract = readRecordText(manifest, ["context_contract", "contract"]);
+  const degraded =
+    manifest.degraded === true ||
+    Boolean(exclusionNote) ||
+    truncated.length > 0 ||
+    excluded.length > 0;
+
+  const hasContent =
+    versions.length + included.length + truncated.length + excluded.length + blockTokens.length > 0 ||
+    tokenSummary !== null ||
+    exclusionNote !== null ||
+    contract !== null;
+  if (!hasContent) return null;
+
+  return {
+    versions,
+    included,
+    truncated,
+    excluded,
+    blockTokens,
+    tokenSummary,
+    degraded,
+    exclusionNote,
+    contract,
+  };
 }
 
 /**
@@ -1508,6 +1679,12 @@ export interface ArtifactVersionCreateInput {
   approval_status?: "provisional" | "approved";
   /** Provenance, e.g. `{ run_id }`. Older servers ignore the extra field. */
   source_context?: Record<string, unknown> | null;
+  /**
+   * ADR-021 / ARCHITECTURE §4.8.3 (REQ-046): the author's "what changed"
+   * note stored with the version row. Additive — servers that predate the
+   * change ignore it; readers must treat it as optional.
+   */
+  change_summary?: string | null;
 }
 
 /** 201 response of `POST /api/artifacts/{artifact_id}/versions`. */
@@ -1528,6 +1705,14 @@ export interface ArtifactVersionInfo {
   approval_status?: string | null;
   content?: string | null;
   source_context?: Record<string, unknown> | null;
+  /**
+   * Additive from the editable-versioned-outputs change (ADR-021,
+   * ARCHITECTURE §4.8.3): the author's change note and the server row
+   * timestamp. Pre-change servers omit both — history views must fall
+   * back gracefully.
+   */
+  change_summary?: string | null;
+  created_at?: string | null;
 }
 
 /**
@@ -1605,6 +1790,309 @@ export function getArtifactVersions(
     `/api/artifacts/${artifactId}/versions`,
     accessToken
   );
+}
+
+/* --------------------------------------------------------------------------
+ * Editable + versioned outputs (ADR-021/022, DESIGN_SPEC §3.19, UI-ADR-12,
+ * ARCHITECTURE §4.8.3, REQ-046–REQ-048). Every accepted output is editable:
+ * a save NEVER mutates a stored version — it appends a new immutable
+ * `writer` version carrying `{edited_from, stage_type}` + `change_summary`.
+ * History reads `GET /artifacts/{id}/versions` (already content-bearing);
+ * restore is `POST /artifacts/{id}/versions/{n}/restore`, which copies the
+ * chosen content into a NEW version (origin `writer`, `restored_from`).
+ * ------------------------------------------------------------------------ */
+
+export interface ArtifactEditVersionInput {
+  /** Serialized edited content (JSON string of the artifact document). */
+  content: string;
+  /** Version number the edit was seeded from (`source_context.edited_from`). */
+  editedFrom: number;
+  /** Author's optional "what changed" note → the row's `change_summary`. */
+  changeSummary?: string | null;
+  /** Owning stage_type, kept in `source_context` (per the accept contract). */
+  stageType?: string | null;
+  /**
+   * Update path alias for the same append-only write. There is deliberately
+   * NO in-place content update endpoint (§4.8.3): an "update" always creates
+   * the next version via `POST /artifacts/{id}/versions`.
+   */
+}
+
+/** 201 response of the edit/save version write. */
+export interface ArtifactVersionUpdated {
+  id?: number;
+  version_number: number;
+}
+
+/**
+ * Save a pencil edit as a NEW version (REQ-046/047): origin `writer`,
+ * `provisional`, `source_context: {edited_from, stage_type}`, `change_summary`.
+ * Prior versions stay byte-identical — the backend `snapshot` increments the
+ * version number and no endpoint rewrites content in place.
+ */
+export function editArtifactVersion(
+  artifactId: number,
+  input: ArtifactEditVersionInput,
+  accessToken: string
+): Promise<ArtifactVersionUpdated> {
+  const summary = input.changeSummary?.trim();
+  return createArtifactVersion(
+    artifactId,
+    {
+      content: input.content,
+      origin: "writer",
+      approval_status: "provisional",
+      source_context: {
+        edited_from: input.editedFrom,
+        ...(input.stageType ? { stage_type: input.stageType } : {}),
+      },
+      ...(summary ? { change_summary: summary } : {}),
+    },
+    accessToken
+  );
+}
+
+/**
+ * Restore a historical version as a NEW version (REQ-048): the backend
+ * copies the chosen content forward (`origin=writer`,
+ * `source_context={restored_from}`) and makes it current; the historical
+ * row is never rewritten.
+ */
+export function restoreArtifactVersion(
+  artifactId: number,
+  versionNumber: number,
+  accessToken: string
+): Promise<ArtifactVersionUpdated> {
+  return apiRequest<ArtifactVersionUpdated>(
+    `/api/artifacts/${artifactId}/versions/${versionNumber}/restore`,
+    accessToken,
+    { method: "POST" }
+  );
+}
+
+/**
+ * Render a stored version's content for display/diff: pretty-printed JSON
+ * when parseable, raw text otherwise. Deterministic and lossless so the
+ * diff reads like the document, not like a one-line blob.
+ */
+export function formatVersionContentForDisplay(content: string | null | undefined): string {
+  if (typeof content !== "string") return "";
+  const trimmed = content.trim();
+  if (!trimmed) return content ?? "";
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return content;
+  }
+}
+
+/** One line of a read-only client diff (UI-ADR-12 §3.19 "history" state). */
+export interface DiffLine {
+  type: "same" | "add" | "del";
+  text: string;
+}
+
+/** Diff blow-up guard: beyond this many lines the two sides collapse to a
+ * full del+add block instead of an O(n·m) LCS table. */
+const DIFF_MAX_LINES = 1500;
+
+/**
+ * Deterministic line diff (LCS backtrace) between two version contents —
+ * pure, client-side, no new dependency. Used to render the read-only diff
+ * between a selected version and the current one (§3.19).
+ */
+export function diffLineTexts(from: string, to: string): DiffLine[] {
+  const a = from.split(/\r?\n/);
+  const b = to.split(/\r?\n/);
+  if (a.length > DIFF_MAX_LINES || b.length > DIFF_MAX_LINES) {
+    return [...a.map((text) => ({ type: "del" as const, text })), ...b.map((text) => ({ type: "add" as const, text }))];
+  }
+  const rows = a.length;
+  const cols = b.length;
+  // dp[i][j] = LCS length of a[i:], b[j:].
+  const dp: number[][] = Array.from({ length: rows + 1 }, () => new Array<number>(cols + 1).fill(0));
+  for (let i = rows - 1; i >= 0; i -= 1) {
+    for (let j = cols - 1; j >= 0; j -= 1) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const lines: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < rows && j < cols) {
+    if (a[i] === b[j]) {
+      lines.push({ type: "same", text: a[i] });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      lines.push({ type: "del", text: a[i] });
+      i += 1;
+    } else {
+      lines.push({ type: "add", text: b[j] });
+      j += 1;
+    }
+  }
+  while (i < rows) lines.push({ type: "del", text: a[i++] });
+  while (j < cols) lines.push({ type: "add", text: b[j++] });
+  return lines;
+}
+
+/**
+ * Human metadata for one version row in the history list (UI-ADR-12):
+ * version, origin, timestamp (server `created_at` when served), change
+ * summary — text, never color alone. Falls back safely on pre-change
+ * servers that omit `change_summary`/`created_at`.
+ */
+export function describeVersionRow(version: ArtifactVersionInfo): {
+  label: string;
+  originLabel: string;
+  timestampLabel: string;
+  summaryLabel: string;
+} {
+  const origin = version.origin === "writer" ? "you" : version.origin === "agent" ? "agent" : version.origin ?? "unknown origin";
+  let timestamp = "timestamp not reported";
+  if (typeof version.created_at === "string" && version.created_at.trim()) {
+    const parsed = new Date(version.created_at);
+    timestamp = Number.isNaN(parsed.getTime()) ? version.created_at : parsed.toLocaleString();
+  }
+  const summary = version.change_summary?.trim();
+  return {
+    label: `v${version.version_number}`,
+    originLabel: origin,
+    timestampLabel: timestamp,
+    summaryLabel: summary || "No change note recorded",
+  };
+}
+
+/* ------------------------------------------------- edit form <-> content */
+
+/** One field of the pencil-edit form (DESIGN_SPEC §3.19 field-structured). */
+export interface EditField {
+  /** Top-level content key; `parent.child` for flattened scalar objects. */
+  key: string;
+  label: string;
+  /** "text" = raw string seed; "json" = pretty-printed structure seed. */
+  kind: "text" | "json";
+  seed: string;
+}
+
+function isPrimitive(value: unknown): boolean {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+  );
+}
+
+/** True when every entry of a plain object is a primitive (brief-fields style). */
+function isScalarOnlyObject(value: unknown): value is Record<string, unknown> {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.values(value as Record<string, unknown>).every(isPrimitive)
+  );
+}
+
+/**
+ * Seed the editable form from the accepted content object: one field per
+ * top-level key, flattening scalar-only objects (the brief's fields) into
+ * one input per field so brief/plan/canon documents render field-structured
+ * (§3.19). Arrays/nested structures stay structured JSON textareas — the
+ * document round-trips without loss.
+ */
+export function seedEditFields(content: Record<string, unknown>): EditField[] {
+  const fields: EditField[] = [];
+  for (const [key, value] of Object.entries(content)) {
+    if (typeof value === "string") {
+      fields.push({ key, label: humanizeIdentifier(key), kind: "text", seed: value });
+    } else if (isScalarOnlyObject(value)) {
+      for (const [childKey, childValue] of Object.entries(value)) {
+        fields.push({
+          key: `${key}.${childKey}`,
+          label: `${humanizeIdentifier(key)} — ${humanizeIdentifier(childKey)}`,
+          kind: "text",
+          seed: childValue === null ? "" : String(childValue),
+        });
+      }
+    } else {
+      fields.push({
+        key,
+        label: humanizeIdentifier(key),
+        kind: "json",
+        seed: JSON.stringify(value, null, 2),
+      });
+    }
+  }
+  return fields;
+}
+
+/** Keep untouched primitive seeds as their original JSON literal values. */
+function seedAsLiteral(seed: string): string | number | boolean | null {
+  if (/^-?\d+(\.\d+)?$/.test(seed.trim()) && Number.isFinite(Number(seed))) return Number(seed);
+  if (seed === "true") return true;
+  if (seed === "false") return false;
+  if (seed === "null" || seed.trim() === "") return null;
+  return seed;
+}
+
+/** Coerce an edited text back to the seeded primitive type where possible. */
+function coercePrimitive(text: string, seed: string): string | number | boolean | null {
+  if (text === seed) return seedAsLiteral(seed);
+  if (/^-?\d+(\.\d+)?$/.test(seed.trim()) && Number.isFinite(Number(seed))) {
+    const asNumber = Number(text.trim());
+    return Number.isFinite(asNumber) ? asNumber : text;
+  }
+  if (seed === "true" || seed === "false") {
+    if (text.trim() === "true") return true;
+    if (text.trim() === "false") return false;
+    return text;
+  }
+  if (seed.trim() === "" || seed === "null") return text === "" ? null : text;
+  return text;
+}
+
+/**
+ * Reassemble the document from the edited fields. Returns the serialized
+ * content or per-field JSON parse errors — an invalid structure blocks the
+ * save instead of corrupting the document (§3.19 `error` state: the form
+ * still holds the content, retry).
+ */
+export function assembleEditedContent(
+  content: Record<string, unknown>,
+  values: Readonly<Record<string, string>>
+): { content: string | null; errors: Record<string, string> } {
+  const assembled: Record<string, unknown> = {};
+  const errors: Record<string, string> = {};
+  for (const field of seedEditFields(content)) {
+    const text = values[field.key] ?? field.seed;
+    if (field.kind === "json") {
+      try {
+        assembled[field.key] = JSON.parse(text);
+      } catch {
+        errors[field.key] =
+          "This must be valid JSON (arrays/objects are edited as structured JSON). Fix it to save — your text is kept.";
+        continue;
+      }
+      continue;
+    }
+    const dot = field.key.indexOf(".");
+    if (dot < 0) {
+      assembled[field.key] = text;
+      continue;
+    }
+    const parent = field.key.slice(0, dot);
+    const child = field.key.slice(dot + 1);
+    const bucket =
+      assembled[parent] && typeof assembled[parent] === "object" && !Array.isArray(assembled[parent])
+        ? (assembled[parent] as Record<string, unknown>)
+        : {};
+    bucket[child] = coercePrimitive(text, field.seed);
+    assembled[parent] = bucket;
+  }
+  return { content: Object.keys(errors).length > 0 ? null : JSON.stringify(assembled), errors };
 }
 
 /** Result of one accept write. */

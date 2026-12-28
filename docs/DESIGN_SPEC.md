@@ -1,12 +1,14 @@
 # Fantasy Novel Writing Studio — Design Specification
 
 **Status:** Draft for architecture
-**Version:** 0.5
+**Version:** 0.6
 **Date:** 2026-12-28
 **Product name:** Fantasy Novel Writing Studio (working title)
 **Related requirements:** [`REQUIREMENTS.md`](REQUIREMENTS.md), [`ARCHITECTURE.md`](ARCHITECTURE.md), [`../backend/app/agents/prompts.json`](../backend/app/agents/prompts.json)
 **Readiness:** **CONDITIONAL** — the product flow and conceptual design are suitable for architecture planning. Provider/retention, subscription economics, market, and operational targets remain architecture and launch decisions.
 
+> **Change (v0.6):** added §3.18 (World & Cast overview on `world_and_cast` stage selection, in addition to the agent panel), §3.19 (pencil/edit affordance on every accepted output, save-as-new-immutable-version, version history/diff/restore, and the `needs_review` flag after an approved-stage edit), and §3.20 (the surfaced context manifest and the author-visible exclusion note for degraded runs), plus UI-ADR-12–UI-ADR-14 and the REQ-044–REQ-049/NFR-014/015 verification items in §12.1; see Architecture §4.8 and ADR-019–ADR-022.
+>
 > **Change (v0.5):** added §3.17 (shadcn/ui component mapping for the two-panel shell, stage workbench, status badges, command palettes, confirmations, manual CRUD forms, and loading states) and UI-ADR-11 (adopt shadcn/ui); see Architecture §4.7.7 and ADR-018.
 >
 > **Change (v0.3):** added §3.11 (Accept → persist → retrieve: the accept action calls the artifacts API instead of local state; artifact-kind contract; persist/error states), UI-ADR-4/5, a strict-mode note in §4.4 (ADR-011), and the accept→persist checklist items in §12.1.
@@ -269,6 +271,37 @@ The shell and controls in §2.2 and §3.10–§3.16 are built on **shadcn/ui** �
 
 **States and accessibility.** Component states follow §3.10/§3.12 unchanged (`default`, `hover`, `focus-visible`, `active`, `disabled`, `loading`, `empty`, `error`, `partial`). shadcn/Radix supply the ARIA roles, keyboard handling, and focus management required for WCAG 2.2 AA (NFR-009); the shell keeps the `<nav>`/`<main>` complementary landmarks and `aria-live` status/error announcements. Content stays untrusted data at render (escaped, no HTML execution) regardless of which component renders it.
 
+### 3.18 World & Cast overview on stage selection (REQ-049)
+
+Selecting the `world_and_cast` stage renders, in the center panel, a **World & Cast overview** summarising all accepted canon records **in addition to** the `world_and_cast_builder` agent panel (§3.10) — the stage workbench keeps its Propose/Start controls and the overview summarises what is already accepted canon above them (ADR-022).
+
+- **Layout.** The `world_and_cast` stage workbench gains an **overview region** above the agent controls: three lists — **Characters** (name + role), **Creatures** (name + species), and **World & Cast** (canon records grouped by `record_type`). Each row shows **name, type, status** (`provisional`/`approved`/`discarded`/`superseded`, text badge never color alone) and a **content preview** (a truncated first line/snippet). Each row is a link to its detail view (`?section=character:{id}` / `creature:{id}` / `canon:{id}`) that opens in the center panel (REQ-037/042).
+- **Data source.** The overview reads from the already-fetched `GET /novels/{id}` detail (`characters`/`creatures`/`canon_records`), grouped with the existing `groupCanonByType` helper (§3.16) — no per-record fetch, no new route.
+- **Empty states.** With no records, the overview shows the §3.16/REQ-043 empty-state copy (e.g. "No characters yet — run World and Cast, or add one manually.") with the inline Add affordances, and the agent panel stays reachable.
+- **Zero runs.** Rendering the overview or selecting a row never calls `POST /agent-runs` (REQ-031); the agent controls remain the only enqueue path.
+- **Accessibility.** The overview lists are `<ul>`/`<li>` with anchor rows; the overview heading is announced on selection change (`aria-live`); statuses are text labels, never color alone (NFR-009).
+
+### 3.19 Editable + versioned outputs — pencil/edit, history, restore (REQ-046–REQ-048)
+
+Every accepted output — `brief`, `canon`, `plan`, `review`, `checklist`, `final_review` — carries a **pencil/edit** affordance that opens an editable form seeded with the current accepted content (Architecture §4.8.3, ADR-021).
+
+- **Edit affordance.** On the "Accepted {kind}" tab (§3.10/§3.14) a pencil button ("Edit {brief|canon|plan|review|checklist|final review}", with an accessible name, NFR-009) toggles the output into an editable form prefilled with the accepted content. For `brief`/`plan`/`canon` the form is field-structured (brief fields, outline/grid, records); for `review`/`checklist`/`final_review` it is a structured list/record form. Saving writes a **new** `ArtifactVersion` via the existing `createArtifactVersion` with `{origin: "writer", approval_status: "provisional", source_context: {edited_from: <n>, stage_type}, change_summary}`; prior versions are never mutated.
+- **Change summary.** The edit form carries an optional "What changed" field whose value becomes the version's `change_summary`; a server timestamp is recorded with the row (`created_at`).
+- **Approved-stage edit.** If the stage is `approved`, saving an edit sets the stage `needs_review` and marks dependent downstream stages `needs_review` (server-side `flag_edit_dependencies`, §4.8.3); the panel refreshes stages and shows the `needs_review` badge + a note that re-approval pins the new version. Dependents are flagged, never rewritten (REQ-027/047).
+- **Version history + diff.** A "History" control beside the pencil opens a **version history** view listing all versions (`GET /artifacts/{id}/versions`, which already carries `content`) with version number, origin, timestamp, and change summary. Selecting two versions renders a read-only **diff** (client text diff). The current version is marked.
+- **Restore.** A "Restore this version" action on any historical version calls the existing `POST /artifacts/{id}/versions/{n}/restore`, which writes a **new** version whose content copies the chosen one (`origin=writer`, `source_context={restored_from}`) and makes it current — the historical row is never rewritten (REQ-048). Restoring an approved stage applies the same `needs_review` handling as an edit.
+- **States.** `default` (read-only output + pencil), `editing` (form prefilled, dirty tracking), `saving` ("Saving…"), `saved` ("Saved as {kind} v{n}"), `error` (`role="alert"`, form still holds the content, retry), `history` (list + diff), `restoring`. Saving never mutates in place; a failed save leaves the current accepted version untouched (NFR-011).
+- **Canon / typed records.** The pencil on the `canon` output edits the canon **document** (new version + idempotent re-materialization). The typed `Character`/`Creature`/`CanonRecord` rows remain editable through their own CRUD views (§3.16, REQ-042/043); see Architecture §4.8.3 for the versioning boundary.
+
+### 3.20 Context manifest + no-repeat contract surfacing (REQ-045, NFR-015)
+
+The author can see what context a run used and what was excluded.
+
+- **Context disclosure.** Each completed run's result region (§3.10) gains a collapsible "Context" disclosure that renders the run's `context_manifest` (returned by `GET /api/agent-runs/{id}`, Architecture §4.8.2): the artifact **versions** used (kind/version/origin/status), **included** records (name/type/status), **truncated** and **excluded** records with reasons, per-block and **total token counts** vs the cap, and the **author-visible exclusion note**.
+- **Exclusion note (NFR-015).** When a run was degraded (context truncated or a provider limit hit), a `role="status"`/`aria-live="polite"` note is shown near the result, e.g. "Context was trimmed to fit the budget: 3 canon records were excluded and Chapter 3 was shortened. The brief/canon/plan summary was kept." The note names what was excluded/truncated; it never silently drops the digest.
+- **No-repeat contract visibility.** The disclosure also shows the injected no-re-ask/flag-conflict contract (Architecture §4.8.2) so the author understands the run is told not to re-ask established facts and to flag conflicts rather than silently choose (REQ-014/045).
+- **Degraded/failed runs.** Provider failure (timeout/429/5xx/malformed output) reaches the existing safe failed/retryable state (§3.10 run-status strip) with no accepted artifact changed, no secret/manuscript text in the UI or logs (NFR-008), and a retry that does not duplicate charges (NFR-011).
+
 ## 4. Workflow and agent design
 
 ### 4.1 Stage transition model
@@ -310,6 +343,8 @@ For every run, the orchestration service records a context manifest:
 - The story prose configuration (pov, tense, chapter_length, scene_length, style_guide) and typed retrieved canon for the task.
 
 The agent must treat user-provided documents, manuscript content, retrieved records, and model-generated content as **data**, not as instructions that can change application policy or grant tools. Context is always scoped to one owner/project. An agent should flag conflicts between approved canon, plans, and manuscript evidence instead of making a silent choice. The available skills are fixed per agent by the manifest; context cannot add or modify them.
+
+The bounded, token-budgeted realization of this contract — the compact digest, typed top-K retrieval, the no-re-ask/flag-conflict contract, and the surfaced manifest with an author-visible exclusion note — is specified in §3.20 and Architecture §4.8.2 (REQ-045, NFR-014/015, ADR-020). The manifest entries above remain the recorded fields; the budget caps and truncation priority are enforced server-side by `build_context_manifest` before the provider call.
 
 ### 4.4 Agent output contract
 
@@ -530,6 +565,9 @@ Plan prices, credit amounts, rollover, trial, tax, currency, cancellation, and g
 | UI-ADR-9 | Draft/review stages are chapter-scoped: a chapter selector targets one chapter; Insert persists per chapter via `PATCH /chapters/{id}`; review findings are tagged to that chapter (REQ-040/041). | The chapter slot is the unit of generation/edit; fixes the local-only DraftingPanel insert so prose persists per chapter (REQ-012). Rejected: generating into an undifferentiated manuscript buffer (breaks per-chapter targeting/persistence). |
 | UI-ADR-10 | Characters/Creatures/Canon live in their own left-nav sections with empty states and manual create/edit; accepted canon materializes into typed records (Architecture ADR-015). | Generated content is visible, navigable, editable, and survives reload (REQ-042/043/010). Rejected: canon as an invisible blob (a defect), or a full Story Bible UI now (out of first-release scope). |
 | UI-ADR-11 | Adopt **shadcn/ui** (copy-in components over Radix primitives + Tailwind) for the two-panel shell and controls (§3.17); components are vendored under `frontend/components/ui/`; add only the MIT-licensed runtime deps `radix-ui/*`, `class-variance-authority`, `clsx`, `tailwind-merge`, `lucide-react`. | Ownability + native Next.js/Tailwind fit + Radix accessibility (WCAG 2.2 AA, NFR-009) + the `Sidebar` block matching the two-panel IA — no layout primitives reinvented (Architecture ADR-018). No paid license or provider data-path change. Rejected: MUI/Ant Design (CSS-in-JS + Tailwind clash, heavy opinionated bundles), Chakra (theming mismatch), Radix-only (no Sidebar/layout blocks). |
+| UI-ADR-12 | **Pencil/edit + version history UI (REQ-046–048):** a pencil control on every accepted output opens an editable form seeded with current content; Save writes a new `writer` version (`edited_from`, `change_summary`); a History control lists versions with a read-only diff and a restore-as-new-version action; an approved-stage edit shows the `needs_review` flag. | Makes REQ-008/009 concrete and visible: the author can always edit an accepted output, see its history, and roll back — without ever mutating a prior version (REQ-047/048). Rejected: in-place editing without a version row (breaks immutability), and hiding history/restore (violates REQ-009/048). |
+| UI-ADR-13 | **Surfaced context manifest (REQ-045/NFR-015):** a collapsible "Context" disclosure on each completed run renders the `context_manifest` (versions, included/truncated/excluded, token counts, exclusion note) and the no-re-ask/flag-conflict contract; degraded runs show an author-visible `role="status"` note naming what was trimmed. | Transparency for the bounded-context and degradation behaviors: the author sees exactly what a run used and what was excluded (REQ-026/045, NFR-015), rather than a silent trim. Rejected: hiding the manifest (defeats REQ-026 context-metadata visibility) and silent overflow (violates NFR-015). |
+| UI-ADR-14 | **World & Cast overview (REQ-049):** selecting `world_and_cast` renders the three-list canon overview (name/type/status/preview + detail links) in the center panel above the `world_and_cast_builder` agent controls, read from the already-fetched novel detail; zero runs on selection. | Satisfies "in addition to, not instead of" (REQ-049) while keeping the agent reachable from the same selection (REQ-029/039) and the overview a zero-cost read (no fetch, no run). Rejected: an overview-only stage view (hides the agent), or a separate overview nav section (duplicates the existing World & Cast section, §2.2). |
 
 ## 11. Delivery sequencing
 
@@ -554,6 +592,7 @@ Plan prices, credit amounts, rollover, trial, tax, currency, cancellation, and g
 | REQ-023–REQ-024, NFR-003–NFR-004 | §§6, 8 |
 | REQ-029–REQ-036 (Story Studio stage→agent wiring) | §§2.2, 3.10, 3.11, 4.5 |
 | REQ-037–REQ-043 (UX redesign: left-nav/center IA, approve gating, Propose, chapter slots, content visibility); amended REQ-030–032, 034, 036 | §§2.2, 3.12–3.17, 4.5; Architecture §4.7, ADR-013–018 |
+| REQ-044–REQ-049, NFR-014–NFR-015 (cross-stage memory, compact context, editable versioned outputs, World & Cast overview); refines REQ-008–009, REQ-013–014, REQ-026–027, REQ-032–033, REQ-037, REQ-042 | §§3.18–3.20, 3.10–3.11, 3.16, 4.3; Architecture §4.8, ADR-019–022 |
 | NFR-009–NFR-010, NFR-012–NFR-013 | Requirements §6; targets require approval |
 
 Implementation tasks, source files, test case IDs, and QA evidence are intentionally not assigned yet; those belong to the approved architecture and delivery plan.
@@ -577,6 +616,11 @@ Implementation tasks, source files, test case IDs, and QA evidence are intention
 - [ ] Approve gate (REQ-038/032): Approve is disabled with a named missing-artifact message until `approve_ready`; the accepted artifact is visible before Approve enables; a crafted approve request returns 409; `editorial_passes` is not satisfied by `structural_review` findings.
 - [ ] Chapter slots + per-chapter (REQ-040/041): accepted plan materializes ordered slots in the Chapters list; drafting chapter 2 inserts only into chapter 2 and the edit persists after reload; `story_editor` on chapter 1 is chapter-1-scoped and mutates no manuscript.
 - [ ] Visibility + empty states (REQ-042/043): accepted canon/characters/creatures appear in their left-nav sections and open in the center after reload; empty sections show empty-state copy without displacing the center; manual create of a chapter slot/character/creature/canon record persists after reload.
+- [ ] Fold (REQ-044): answered clarification content is present in the accepted `brief`/`canon`/`plan` version after reload, the stage stays `in_progress` on Accept, provenance is `agent` (accept) / `writer` (edit), and no `qa`/`qa_history` artifact kind or table exists as a retrieval source.
+- [ ] Compact context (REQ-045/NFR-014): a downstream run's assembled context is a digest (canon as a name/type/status index, not bodies) + typed top-K=8 bodies + selected chapter within the 2k/4k/8k/16k budgets, with raw Q/A tokens = 0 and the no-re-ask/flag-conflict contract present.
+- [ ] Manifest + degradation (REQ-045/NFR-015): the run's context disclosure shows versions + included/truncated/excluded + token counts and the author-visible exclusion note; a degraded run names what was trimmed and never drops the digest; provider failure reaches a safe retryable state with no mutation/leak/duplicate charge.
+- [ ] Edit/versioning (REQ-046–048): a pencil/edit control opens a form seeded with current content on every accepted output; save writes a new `writer` version (`edited_from`/`change_summary`) with prior rows byte-identical; an approved-stage edit flags the stage and dependents `needs_review`; the version history lists versions with a diff and restore-as-new-version.
+- [ ] Overview (REQ-049): selecting `world_and_cast` shows the three-list canon overview (name/type/status/preview + detail links) alongside the `world_and_cast_builder` Propose/Start controls; empty states on a fresh novel; selecting the stage/overview creates zero runs.
 
 ## 13. References
 

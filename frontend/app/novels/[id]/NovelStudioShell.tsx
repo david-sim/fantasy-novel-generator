@@ -22,7 +22,9 @@
  *
  * No run starts from navigation: this module never calls the agent-runs POST
  * (REQ-031/039). Content records get empty states with inline Add actions
- * and manual create/edit dialogs (REQ-043).
+ * and manual create/edit dialogs (REQ-043). Selecting the `world_and_cast`
+ * stage additionally shows the World & Cast overview above the agent panel
+ * (§3.18 / UI-ADR-14 / REQ-049) — a zero-run read of the same detail.
  */
 import * as React from "react";
 import Link from "next/link";
@@ -79,6 +81,7 @@ import {
 } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
 import StageAgentPanel, { stageLabel, stageStatusVisual } from "./StageAgentPanel";
+import WorldCastOverview from "./WorldCastOverview";
 import ChapterEditor, { AddChapterDialog } from "./ChapterEditor";
 import {
   AddCanonDialog,
@@ -299,16 +302,34 @@ function StudioShell({ novel, initialStages }: NovelStudioShellProps) {
       return {
         title: stageLabel(stage),
         body: (
-          <StageAgentPanel
-            key={stage.stage_type}
-            novelId={novelId}
-            stage={stage}
-            stages={ordered ?? [stage]}
-            onStagesChanged={refreshStagesAndDetail}
-            chapters={chapters}
-            focusedChapterId={focusedChapterId}
-            onChaptersChanged={refreshDetail}
-          />
+          <>
+            {/* World & Cast overview (DESIGN_SPEC §3.18, UI-ADR-14, REQ-049):
+                selecting `world_and_cast` shows the three-list canon overview
+                ABOVE the agent panel — in addition to, never instead of, the
+                world_and_cast_builder Propose/Ask controls. Pure read of the
+                already-fetched novel detail: no fetch, no run, on selection
+                (REQ-031). */}
+            {stage.stage_type === "world_and_cast" && (
+              <div className="mb-4">
+                <WorldCastOverview
+                  novelId={novelId}
+                  detail={detail}
+                  onSelect={selectSection}
+                  onAdd={(target) => setAddTarget(target)}
+                />
+              </div>
+            )}
+            <StageAgentPanel
+              key={stage.stage_type}
+              novelId={novelId}
+              stage={stage}
+              stages={ordered ?? [stage]}
+              onStagesChanged={refreshStagesAndDetail}
+              chapters={chapters}
+              focusedChapterId={focusedChapterId}
+              onChaptersChanged={refreshDetail}
+            />
+          </>
         ),
       };
     }
@@ -403,6 +424,7 @@ function StudioShell({ novel, initialStages }: NovelStudioShellProps) {
     refreshStagesAndDetail,
     refreshDetail,
     dropSection,
+    selectSection,
   ]);
 
   /* ------------------------------------------------------------ render */

@@ -10,6 +10,7 @@ import {
   buildAnsweredQuestionsInstruction,
   collectAnsweredQuestions,
   createAgentRun,
+  editArtifactVersion,
   getAcceptedArtifact,
   getAgentRun,
   getProposeInstruction,
@@ -18,6 +19,7 @@ import {
   modePresentation,
   normalizeArchitectOutline,
   normalizeBriefCoachResult,
+  normalizeContextManifest,
   normalizeGenericResult,
   normalizeReadinessChecklist,
   normalizeStoryEditorFindings,
@@ -29,12 +31,14 @@ import {
   type AgentRunStatus,
   type AnsweredQuestionPair,
   type ChapterOut,
+  type ContextManifestView,
   type Stage,
   type StageStatus,
 } from "@/lib/api";
 import { isChapterScopedStage, pickInitialChapter } from "@/lib/sections";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import OutputVersions from "./OutputVersions";
 import { DraftingResults } from "./DraftingPanel";
 import { StoryEditorResults } from "./ReviewPanel";
 
@@ -68,6 +72,15 @@ import { StoryEditorResults } from "./ReviewPanel";
  *    so a reload shows the author's accepted work (DESIGN_SPEC §3.11).
  * 5. Run status strip: queued/running/succeeded/failed via polling
  *    `GET /api/agent-runs/{run_id}`, announced through an aria-live region.
+ * 6. Version tools on the accepted-artifact tab (UI-ADR-12, §3.19): pencil/
+ *    "Edit {kind}" opens a form seeded with the accepted content; saving
+ *    posts a NEW `writer` version (`edited_from`, `change_summary`).
+ *    "History" lists versions with a read-only diff vs current and a
+ *    restore-as-new-version action; editing an approved stage refreshes the
+ *    stages and shows the needs_review note (REQ-046–REQ-048).
+ * 7. Context disclosure under a completed run (UI-ADR-13, §3.20): the polled
+ *    run's `input_manifest` rendered as versions used + included/truncated/
+ *    excluded records + token counts + the author-visible exclusion note.
  *
  * Runs start only on the author's explicit Ask (REQ-031); candidates mutate
  * nothing until the author accepts/inserts (REQ-033). A stage whose served
@@ -188,7 +201,7 @@ interface AcceptContext {
    */
   stageType?: string | null;
   /** Lets the panel update its rehydrated snapshot after a save. */
-  onAccepted: (versionNumber: number, content: string) => void;
+  onAccepted: (versionNumber: number, content: string, artifactId: number) => void;
 }
 
 async function persistAccept(accept: AcceptContext, content: string) {
@@ -237,7 +250,7 @@ function AcceptBar({
       const saved = await persistAccept(accept, content);
       setSavedVersion(saved.version.version_number);
       setStatus("persisted");
-      accept.onAccepted(saved.version.version_number, content);
+      accept.onAccepted(saved.version.version_number, content, saved.artifact.id);
       onSaved?.(content);
     } catch (err) {
       setStatus("error");
@@ -643,7 +656,7 @@ function WorldCastView({
       setNotice(
         `"${record.name}" added to canon — saved as ${accept.kind} v${saved.version.version_number}. Still provisional: nothing is approved and the stage status is unchanged.`
       );
-      accept.onAccepted(saved.version.version_number, content);
+      accept.onAccepted(saved.version.version_number, content, saved.artifact.id);
     } catch (err) {
       setFailure(
         `Failed to save "${record.name}" to canon: ${
@@ -1094,6 +1107,94 @@ function ResultRegion({
 }
 
 /* --------------------------------------------------------------------------
+ * Surfaced context manifest (DESIGN_SPEC §3.20, UI-ADR-13, ADR-020,
+ * REQ-045/NFR-015). Collapsible disclosure over the completed run's result:
+ * the versions the run used, included / truncated / excluded records,
+ * per-block + total token counts vs the cap, the author-visible exclusion
+ * note (never a silent trim), and the injected no-re-ask/flag-conflict
+ * contract. Hidden entirely when the server build predates `input_manifest`.
+ * ------------------------------------------------------------------------ */
+
+function ManifestList({ heading, items, tone }: { heading: string; items: string[]; tone?: string }) {
+  if (items.length === 0) return null;
+  return (
+    <div className="mt-2">
+      <p className="text-xs font-medium uppercase tracking-wide text-gray-500">{heading}</p>
+      <ul className={`mt-1 list-disc space-y-0.5 pl-5 text-xs leading-relaxed ${tone ?? "text-gray-700"}`}>
+        {items.map((item, index) => (
+          <li key={index}>{item}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** One collapsible manifest disclosure; `heading` names the run it covers. */
+export function RunContextDisclosure({
+  manifest,
+  heading = "Context this run used",
+}: {
+  manifest: ContextManifestView;
+  heading?: string;
+}) {
+  return (
+    <details className="mt-3 rounded border border-gray-200 bg-gray-50 p-3">
+      <summary className="cursor-pointer text-sm font-medium text-gray-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">
+        {heading}
+        {manifest.degraded && (
+          <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800">
+            trimmed
+          </span>
+        )}
+      </summary>
+      {/* NFR-015: a degraded run names what was excluded/truncated — the
+          note is announced politely and never dropped silently. */}
+      {manifest.exclusionNote && (
+        <p
+          role="status"
+          aria-live="polite"
+          className="mt-2 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+        >
+          {manifest.exclusionNote}
+        </p>
+      )}
+      {manifest.tokenSummary && (
+        <p className="mt-2 text-xs text-gray-600">
+          <span className="font-medium">Token budget:</span> {manifest.tokenSummary} (estimated)
+        </p>
+      )}
+      {manifest.blockTokens.length > 0 && (
+        <p className="mt-1 text-xs text-gray-600">
+          {manifest.blockTokens.map((block) => `${block.label}: ${block.value}`).join(" · ")}
+        </p>
+      )}
+      <ManifestList heading={`Artifact versions used (${manifest.versions.length})`} items={manifest.versions} />
+      <ManifestList heading={`Included records (${manifest.included.length})`} items={manifest.included} />
+      <ManifestList
+        heading={`Truncated (${manifest.truncated.length})`}
+        items={manifest.truncated}
+        tone="text-amber-900"
+      />
+      <ManifestList
+        heading={`Excluded (${manifest.excluded.length})`}
+        items={manifest.excluded}
+        tone="text-amber-900"
+      />
+      {manifest.contract && (
+        <div className="mt-2 rounded border border-gray-200 bg-white p-2">
+          <p className="text-xs font-medium uppercase tracking-wide text-gray-500">
+            No-re-ask / flag-conflict contract given to the agent
+          </p>
+          <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-gray-700">
+            {manifest.contract}
+          </p>
+        </div>
+      )}
+    </details>
+  );
+}
+
+/* --------------------------------------------------------------------------
  * final_checks — author-only record form (no agent; REQ-020).
  * ------------------------------------------------------------------------ */
 
@@ -1112,19 +1213,38 @@ const ROUTE_OPTIONS = [
 ] as const;
 
 /** Author-only `final_checks` gate: the record persists as a `final_review` artifact version. */
-function AuthorRecordForm({ stageName, novelId }: { stageName: string; novelId: number }) {
+function AuthorRecordForm({
+  stageName,
+  novelId,
+  stageStatus,
+  onStagesChanged,
+}: {
+  stageName: string;
+  novelId: number;
+  /** Served status of `final_checks` — an edit while approved flags needs_review. */
+  stageStatus: StageStatus;
+  /** Re-fetch the served stages after an approved-stage edit/restore (REQ-047). */
+  onStagesChanged?: () => void | Promise<void>;
+}) {
   const fieldId = useId();
   const [route, setRoute] = useState<string>("");
   const [version, setVersion] = useState("");
   const [completed, setCompleted] = useState("");
   const [unresolved, setUnresolved] = useState("");
   const [attested, setAttested] = useState(false);
+  const [changeSummary, setChangeSummary] = useState("");
   const [record, setRecord] = useState<FinalRecord | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedVersion, setSavedVersion] = useState<number | null>(null);
   const [persistFailure, setPersistFailure] = useState<string | null>(null);
   const [unreadableNote, setUnreadableNote] = useState<string | null>(null);
+  // Version tools state (UI-ADR-12): the artifact row + last readable raw
+  // content so re-records write `edited_from` and history/diff/restore can
+  // address the same artifact.
+  const [artifactId, setArtifactId] = useState<number | null>(null);
+  const [currentContent, setCurrentContent] = useState<Record<string, unknown> | null>(null);
+  const [reviewNote, setReviewNote] = useState<string | null>(null);
 
   const lines = (value: string) =>
     value
@@ -1133,6 +1253,22 @@ function AuthorRecordForm({ stageName, novelId }: { stageName: string; novelId: 
       .filter(Boolean);
 
   const canRecord = route !== "" && version.trim() !== "" && attested;
+
+  /** Map a stored final_review content object onto the record view. */
+  function recordFromContent(content: Record<string, unknown>): FinalRecord {
+    const text = (value: unknown) => (typeof value === "string" ? value : "");
+    const list = (value: unknown) =>
+      Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+    const routeValue = text(content.route);
+    return {
+      route:
+        text(content.route_label) || (routeValue ? humanizeIdentifier(routeValue) : "Recorded route"),
+      version: text(content.version) || "Unspecified manuscript version",
+      completed: list(content.completed),
+      unresolved: list(content.unresolved),
+      recordedAt: text(content.recorded_at) || "an earlier session",
+    };
+  }
 
   // UI-ADR-5 rehydration: a reload shows the author's saved final review.
   useEffect(() => {
@@ -1143,21 +1279,10 @@ function AuthorRecordForm({ stageName, novelId }: { stageName: string; novelId: 
         const found = await getAcceptedArtifact(novelId, "final_review", token);
         if (!active || !found) return;
         setSavedVersion(found.version.version_number);
-        const content = found.content;
-        if (content) {
-          const text = (value: unknown) => (typeof value === "string" ? value : "");
-          const list = (value: unknown) =>
-            Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-          const routeValue = text(content.route);
-          setRecord({
-            route:
-              text(content.route_label) ||
-              (routeValue ? humanizeIdentifier(routeValue) : "Recorded route"),
-            version: text(content.version) || "Unspecified manuscript version",
-            completed: list(content.completed),
-            unresolved: list(content.unresolved),
-            recordedAt: text(content.recorded_at) || "an earlier session",
-          });
+        setArtifactId(found.artifact.id);
+        setCurrentContent(found.content);
+        if (found.content) {
+          setRecord(recordFromContent(found.content));
         } else {
           setUnreadableNote(
             `A final review record exists (final_review v${found.version.version_number}), but this backend build does not return saved version content — re-record to update it.`
@@ -1170,6 +1295,7 @@ function AuthorRecordForm({ stageName, novelId }: { stageName: string; novelId: 
     return () => {
       active = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [novelId]);
 
   async function handleRecord() {
@@ -1187,26 +1313,41 @@ function AuthorRecordForm({ stageName, novelId }: { stageName: string; novelId: 
     try {
       // Author-authored provenance: origin "writer", no run behind it.
       const token = await getAccessToken();
-      const saved = await persistAcceptedArtifact(
-        novelId,
-        "final_review",
-        JSON.stringify(payload),
-        null,
-        token,
-        "writer"
-      );
-      setRecord({
-        route: payload.route_label,
-        version: payload.version,
-        completed: payload.completed,
-        unresolved: payload.unresolved,
-        recordedAt: payload.recorded_at,
-      });
-      setSavedVersion(saved.version.version_number);
+      const raw = JSON.stringify(payload);
+      let versionNumber: number;
+      if (artifactId !== null && savedVersion !== null) {
+        // Re-recording edits the SAME artifact as a NEW immutable version
+        // with `edited_from` + change_summary (REQ-046/047, §4.8.3).
+        const updated = await editArtifactVersion(
+          artifactId,
+          { content: raw, editedFrom: savedVersion, changeSummary, stageType: "final_checks" },
+          token
+        );
+        versionNumber = updated.version_number;
+      } else {
+        const created = await persistAcceptedArtifact(novelId, "final_review", raw, null, token, "writer");
+        versionNumber = created.version.version_number;
+        setArtifactId(created.artifact.id);
+      }
+      setRecord(recordFromContent(payload));
+      setCurrentContent(payload);
+      setSavedVersion(versionNumber);
       setUnreadableNote(null);
+      setChangeSummary("");
       setNotice(
-        `Final review recorded as final_review v${saved.version.version_number} — durable and provisional. Approving ${stageName} is still a separate action.`
+        `Final review recorded as final_review v${versionNumber} — durable and provisional. Approving ${stageName} is still a separate action.`
       );
+      if (stageStatus === "approved") {
+        // Approved-stage edit: the server flags this stage + downstream
+        // stages needs_review (never rewrites them); refresh + surface it.
+        await onStagesChanged?.();
+        setReviewNote(
+          `This stage was approved, so re-recording ${stageName} as final_review v${versionNumber} marked it ` +
+            `“Needs review”. Re-approving the stage pins the new version; nothing downstream was rewritten.`
+        );
+      } else {
+        void onStagesChanged?.();
+      }
     } catch (err) {
       setPersistFailure(
         err instanceof Error ? err.message : "Failed to save the final review record."
@@ -1266,9 +1407,10 @@ function AuthorRecordForm({ stageName, novelId }: { stageName: string; novelId: 
           <button
             type="button"
             onClick={() => setRecord(null)}
+            aria-label="Edit final review — opens the record form seeded with the current content"
             className="mt-3 rounded border border-gray-300 bg-white px-3 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
           >
-            Edit record
+            ✎ Edit final review
           </button>
         </div>
       ) : (
@@ -1342,6 +1484,24 @@ function AuthorRecordForm({ stageName, novelId }: { stageName: string; novelId: 
               I approve this record as my final review decision.
             </label>
           </div>
+          {savedVersion !== null && (
+            <div>
+              <label htmlFor={`${fieldId}-change-summary`} className="block text-sm font-medium text-gray-700">
+                What changed?{" "}
+                <span className="font-normal text-gray-500">
+                  (optional — stored with final_review v{savedVersion + 1}+)
+                </span>
+              </label>
+              <input
+                id={`${fieldId}-change-summary`}
+                type="text"
+                value={changeSummary}
+                onChange={(event) => setChangeSummary(event.target.value)}
+                placeholder="e.g. Rights verified after the last pass."
+                className="mt-1 w-full rounded border border-gray-300 px-3 py-1.5 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              />
+            </div>
+          )}
           <button
             type="button"
             onClick={() => void handleRecord()}
@@ -1369,6 +1529,14 @@ function AuthorRecordForm({ stageName, novelId }: { stageName: string; novelId: 
           </span>
         )}
         {notice && <span className="mt-2 block rounded bg-green-50 px-3 py-2 text-sm text-green-800">{notice}</span>}
+        {reviewNote && (
+          <span
+            role="status"
+            className="mt-2 block rounded border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+          >
+            {reviewNote}
+          </span>
+        )}
       </p>
       {persistFailure && (
         <p role="alert" className="mt-2 rounded bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -1386,6 +1554,25 @@ function AuthorRecordForm({ stageName, novelId }: { stageName: string; novelId: 
         Recording again saves a newer version — a later change to approved upstream material should
         be reflected by re-recording this review.
       </p>
+
+      {/* Version history + diff + restore for the final_review output, on the
+          same pencil/version contract as the agent stages (UI-ADR-12). */}
+      {artifactId !== null && savedVersion !== null && (
+        <OutputVersions
+          key={artifactId}
+          kind="final_review"
+          stageType="final_checks"
+          stageStatus={stageStatus}
+          snapshot={{ artifactId, versionNumber: savedVersion, content: currentContent }}
+          onSaved={(versionNumber, content) => {
+            setSavedVersion(versionNumber);
+            setCurrentContent(content);
+            if (content) setRecord(recordFromContent(content));
+            setNotice(`final_review v${versionNumber} is now the current accepted record.`);
+          }}
+          onStagesChanged={onStagesChanged}
+        />
+      )}
     </div>
   );
 }
@@ -1479,6 +1666,10 @@ export default function StageAgentPanel({
   const [runMode, setRunMode] = useState<string | null>(null);
   const [runResult, setRunResult] = useState<Record<string, unknown> | null>(null);
   const [runFailure, setRunFailure] = useState<string | null>(null);
+  // Surfaced context manifest for the current run (UI-ADR-13 / REQ-045):
+  // captured from `GET /api/agent-runs/{id}` when the server sends the
+  // additive `input_manifest`; null renders no disclosure (older builds).
+  const [runManifest, setRunManifest] = useState<ContextManifestView | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -1495,11 +1686,13 @@ export default function StageAgentPanel({
   const [prefillState, setPrefillState] = useState<"idle" | "prefilling" | "prefilled">("idle");
   const [prefillError, setPrefillError] = useState<string | null>(null);
   // Rehydrated accepted artifact for this stage's kind (UI-ADR-5): updated on
-  // mount and after each successful Accept.
+  // mount and after each successful Accept. The artifact id is kept so the
+  // pencil/history/restore controls (UI-ADR-12) can address the version rows.
   const [acceptedSnapshot, setAcceptedSnapshot] = useState<{
     kind: string;
     versionNumber: number;
     content: Record<string, unknown> | null;
+    artifactId: number;
   } | null>(null);
 
   const stopPolling = useCallback(() => {
@@ -1529,6 +1722,7 @@ export default function StageAgentPanel({
             kind: artifactKind,
             versionNumber: found.version.version_number,
             content: found.content,
+            artifactId: found.artifact.id,
           });
         }
       } catch {
@@ -1547,7 +1741,7 @@ export default function StageAgentPanel({
           kind: artifactKind,
           runId,
           stageType: stage.stage_type,
-          onAccepted: (versionNumber, content) => {
+          onAccepted: (versionNumber, content, artifactId) => {
             let parsed: Record<string, unknown> | null = null;
             try {
               const value = JSON.parse(content);
@@ -1557,7 +1751,12 @@ export default function StageAgentPanel({
             } catch {
               parsed = null;
             }
-            setAcceptedSnapshot({ kind: artifactKind, versionNumber, content: parsed });
+            setAcceptedSnapshot({
+              kind: artifactKind,
+              versionNumber,
+              content: parsed,
+              artifactId,
+            });
             // Accepting may complete the stage's expected artifact — refresh
             // the served approve_ready/approve_blocker (ARCHITECTURE §4.7.3).
             void onStagesChanged?.();
@@ -1598,12 +1797,14 @@ export default function StageAgentPanel({
           stopPolling();
           setRunMode(polled.mode ?? requestedMode);
           setRunResult(polled.result);
+          setRunManifest(normalizeContextManifest(polled.input_manifest));
           setRunFailure(null);
           setNotice("The run finished. Results are below — nothing changes until you act on them.");
         } else if (polled.status === "failed") {
           stopPolling();
           setRunMode(polled.mode ?? requestedMode);
           setRunResult(null);
+          setRunManifest(null);
           setRunFailure(polled.error_message ?? "The agent run failed.");
         } else if (
           startedAtRef.current !== null &&
@@ -1652,6 +1853,7 @@ export default function StageAgentPanel({
       setRunMode(mode);
       setRunResult(null);
       setRunFailure(null);
+      setRunManifest(null);
       setStillWorking(false);
       startedAtRef.current = Date.now();
       setRunStatus(created.status === "running" ? "running" : "queued");
@@ -1825,7 +2027,12 @@ export default function StageAgentPanel({
       {/* 3a. Author-only stage (`agent_id` served as null): record form,
           persisted as a `final_review` artifact version (REQ-020/REQ-033). */}
       {!isLocked && agentId === null && (
-        <AuthorRecordForm stageName={name} novelId={novelId} />
+        <AuthorRecordForm
+          stageName={name}
+          novelId={novelId}
+          stageStatus={stage.status}
+          onStagesChanged={onStagesChanged}
+        />
       )}
 
       {/* 3b. Mapped agent controls for every other unlocked stage. */}
@@ -2037,19 +2244,24 @@ export default function StageAgentPanel({
 
           {/* 4. Result region: the run's candidate (with Accept persisting to
               the artifacts API), or — when there is no live run — the stage's
-              accepted artifact rehydrated from the server (UI-ADR-4/5). */}
+              accepted artifact rehydrated from the server (UI-ADR-4/5). The
+              collapsible Context disclosure under a completed run surfaces the
+              run's input manifest + exclusion note (UI-ADR-13, REQ-045). */}
           {!busy && runStatus === "succeeded" && runId !== null && (
-            <ResultRegion
-              agentId={agentId}
-              runId={runId}
-              mode={runMode}
-              result={runResult}
-              accept={acceptContext}
-              ask={askWithAnswers}
-              novelId={novelId}
-              targetChapter={chapterScoped ? targetChapter : null}
-              onChapterSaved={() => void onChaptersChanged?.()}
-            />
+            <>
+              <ResultRegion
+                agentId={agentId}
+                runId={runId}
+                mode={runMode}
+                result={runResult}
+                accept={acceptContext}
+                ask={askWithAnswers}
+                novelId={novelId}
+                targetChapter={chapterScoped ? targetChapter : null}
+                onChapterSaved={() => void onChaptersChanged?.()}
+              />
+              {runManifest !== null && <RunContextDisclosure manifest={runManifest} />}
+            </>
           )}
           {!busy &&
             runStatus !== "succeeded" &&
@@ -2120,6 +2332,31 @@ export default function StageAgentPanel({
                       </p>
                     )}
                   </div>
+                  {/* Pencil/edit + version history + diff + restore on every
+                      accepted output (UI-ADR-12, REQ-046–REQ-048): saves append
+                      new `writer` versions — stored rows are never rewritten —
+                      and an approved-stage edit refreshes the stages and shows
+                      the needs_review note. */}
+                  <OutputVersions
+                    key={acceptedSnapshot.artifactId}
+                    kind={artifactKind}
+                    stageType={stage.stage_type}
+                    stageStatus={stage.status}
+                    snapshot={{
+                      artifactId: acceptedSnapshot.artifactId,
+                      versionNumber: acceptedSnapshot.versionNumber,
+                      content: acceptedSnapshot.content,
+                    }}
+                    onSaved={(versionNumber, content) => {
+                      setAcceptedSnapshot({
+                        kind: artifactKind,
+                        versionNumber,
+                        content,
+                        artifactId: acceptedSnapshot.artifactId,
+                      });
+                    }}
+                    onStagesChanged={onStagesChanged}
+                  />
                 </TabsContent>
               )}
           </Tabs>

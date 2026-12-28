@@ -237,6 +237,12 @@ class AgentRun(Base):
     mode: Mapped[Optional[str]] = mapped_column(String(100))
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="queued")
     result: Mapped[Optional[dict]] = mapped_column(JSON)
+    # ADR-020 (docs/ARCHITECTURE.md §4.8.2): the context manifest the worker
+    # assembled for this run (artifact versions used, included/truncated/
+    # excluded records, token counts vs caps, degraded flag and the
+    # author-visible exclusion note). Additive + nullable; surfaced through
+    # GET /api/agent-runs/{id} so the panel can show what the agent saw.
+    input_manifest: Mapped[Optional[dict]] = mapped_column(JSON)
     error_message: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
@@ -291,6 +297,10 @@ class LoreEmbedding(Base):
 # stages, approvals and the usage ledger.
 # ---------------------------------------------------------------------------
 
+# Accept→persist artifact kinds. ADR-019 (docs/ARCHITECTURE.md §4.8.1): there is
+# deliberately **no** ``qa``/``qa_history`` kind — clarification answers are
+# folded into the accepted brief/canon/plan content, and the raw transcript
+# stays in run history, never a downstream retrieval source.
 ARTIFACT_KINDS = (
     "brief",
     "world",
@@ -437,6 +447,11 @@ class ArtifactVersion(Base):
     Immutable snapshot of an artifact's content. New content is always a new
     version row (unique per ``artifact_id`` + ``version_number``); existing
     rows are only ever mutated through ``approval_status`` transitions.
+
+    Provenance lives in ``source_context`` (ADR-019/ADR-021): Accept writes
+    ``{run_id, stage_type}``, a pencil edit writes ``{edited_from,
+    stage_type}`` and a restore writes ``{restored_from}``. ``change_summary``
+    carries the author's own note about what changed.
     """
 
     __tablename__ = "artifact_version"
@@ -456,6 +471,10 @@ class ArtifactVersion(Base):
     source_context: Mapped[Optional[dict]] = mapped_column(
         JSON
     )  # metadata about the run/inputs that produced this version
+    # ADR-021 (docs/ARCHITECTURE.md §4.8.3): human change note for an edit
+    # ("Expanded tone and viewpoint; tightened theme."). Additive + nullable:
+    # every pre-existing version row keeps NULL and stays byte-identical.
+    change_summary: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

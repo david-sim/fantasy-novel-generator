@@ -327,6 +327,6 @@ test("panels rehydrate accepted content on mount (UI-ADR-5)", () => {
 test("final_checks author form persists a writer-provenance final_review version", () => {
   assert.match(panelSource, /persistAcceptedArtifact\(\s*novelId,\s*"final_review",/);
   assert.match(panelSource, /token,\s*"writer"/);
-  assert.match(panelSource, /recorded as final_review v\$\{saved\.version\.version_number\}/);
+  assert.match(panelSource, /recorded as final_review v\$\{versionNumber\}/);
   assert.match(panelSource, /Failed to save your final review/);
 });

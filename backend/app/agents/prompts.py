@@ -12,6 +12,26 @@ def load_prompts() -> dict:
 def get_shared_rules() -> list:
     return load_prompts()["shared_rules"]
 
+def get_context_contract() -> str:
+    """The versioned do-not-re-ask / flag-conflict contract text (ADR-020).
+
+    Injected as the ``context_contract`` run input on every downstream run by
+    ``app.services.context.build_context_manifest``. Returns an empty string
+    when the prompts file predates the contract, so context assembly never
+    fails on a missing key.
+    """
+    contract = load_prompts().get("context_contract")
+    if isinstance(contract, dict):
+        return str(contract.get("text") or "")
+    return str(contract or "")
+
+def get_context_contract_version() -> str:
+    """Version stamp of ``context_contract`` ("" when absent)."""
+    contract = load_prompts().get("context_contract")
+    if isinstance(contract, dict):
+        return str(contract.get("version") or "")
+    return ""
+
 def get_prose_defaults() -> dict:
     return load_prompts()["prose_defaults"]
 

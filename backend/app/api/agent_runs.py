@@ -60,4 +60,16 @@ def get_agent_run(run_id: str, owner_id: str = Depends(get_current_user_id)):
             raise HTTPException(status_code=404, detail="Run not found.")
         if run.owner_id != owner_id:
             raise HTTPException(status_code=403, detail="Not yours.")
-        return {"run_id": run.id, "status": run.status, "agent_id": run.agent_id, "mode": run.mode, "result": run.result, "error_message": run.error_message}
+        return {
+            "run_id": run.id,
+            "status": run.status,
+            "agent_id": run.agent_id,
+            "mode": run.mode,
+            "result": run.result,
+            "error_message": run.error_message,
+            # ADR-020 (§4.8.2): the compact-context manifest the worker assembled
+            # for this run — artifact versions, included/truncated/excluded
+            # records, token counts vs caps, the degraded flag and the
+            # author-visible exclusion note (REQ-026/REQ-045, NFR-015).
+            "input_manifest": run.input_manifest,
+        }

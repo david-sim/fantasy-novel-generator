@@ -93,12 +93,17 @@ def run_agent_job(run_id: str, novel_id: int, agent_id: str, mode: str | None = 
                 )
                 return
         result = fn(**kwargs)
+        # ADR-020 (§4.8.2): the task returns the assembled compact-context
+        # manifest under a reserved key. Pop it before persisting so the
+        # structured output stays clean, and store it on the run for
+        # GET /api/agent-runs/{id} to surface (REQ-026 context metadata).
+        input_manifest = result.pop(tasks.INPUT_MANIFEST_KEY, None) if isinstance(result, dict) else None
         # The runner/provider contract returns {"result": <structured>,
         # "usage": <usage>}. Persist the inner structured output so the API
         # and frontend normalizers can read fields (clarifying_questions,
         # enhanced_brief, options, ...) at the top level of AgentRun.result.
         structured = result.get("result", result) if isinstance(result, dict) else result
-        _update_agent_run(run_id, status="succeeded", result=structured)
+        _update_agent_run(run_id, status="succeeded", result=structured, input_manifest=input_manifest)
         usage = result.get("usage", {}) if isinstance(result, dict) else {}
         input_tokens = int(usage.get("input_tokens") or 0)
         output_tokens = int(usage.get("output_tokens") or 0)

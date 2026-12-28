@@ -1,11 +1,50 @@
 import inspect
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.agents import tasks
 from app.agents.prompts import get_agent, get_prose_defaults
+from app.services import context
+
+
+@pytest.fixture
+def empty_db(monkeypatch):
+    """A working (empty) SQLite schema behind the context assembler's reads.
+
+    Both engine bindings are patched: ``app.db.models.engine`` (used by the
+    context service's self-managed session) and the module-level copy in
+    ``app.services.artifacts`` (used by approved-version resolution).
+    """
+    import app.db.models as models
+    from app.db.models import (
+        Artifact,
+        ArtifactVersion,
+        CanonRecord,
+        Chapter,
+        Character,
+        Creature,
+        Novel,
+        WorkflowStage,
+    )
+
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    for table in (
+        Novel.__table__,
+        Chapter.__table__,
+        Character.__table__,
+        Creature.__table__,
+        CanonRecord.__table__,
+        Artifact.__table__,
+        ArtifactVersion.__table__,
+        WorkflowStage.__table__,
+    ):
+        table.create(engine)
+    monkeypatch.setattr(models, "engine", engine)
+    monkeypatch.setattr("app.services.artifacts.engine", engine)
+    return engine
 
 
 def _capture_invoke():
@@ -32,19 +71,28 @@ def test_drafting_partner_mode_and_prose_config():
     assert "CRAFT REQUIREMENTS" in captured["system_prompt"]
 
 
-def test_drafting_partner_retrieves_canon(monkeypatch):
-    def fake(kind, query, novel_id, k=5, max_chars=700):
-        return [{"text": kind}]
+def test_drafting_partner_retrieves_canon(empty_db, monkeypatch):
+    """§4.8.2: typed top-K retrieval feeds ``retrieved_canon`` (budgeted bodies)."""
 
-    monkeypatch.setattr(tasks, "retrieve", fake)
+    calls = []
+
+    def fake(kind, query, novel_id, k=8, max_chars=1200):
+        calls.append((kind, query, k, max_chars))
+        return [{"id": f"{kind}-1", "text": f"{kind} body", "metadata": {"name": kind.title(), "type": kind}, "distance": 0.1}]
+
+    monkeypatch.setattr("app.services.context.retrieve", fake)
     invoke, captured = _capture_invoke()
     tasks.drafting_partner("write a scene", novel_id=1, invoke=invoke)
-    assert "retrieved_canon" in captured["manifest"]
-    assert "magic" in captured["manifest"]["retrieved_canon"]
+    assert {kind for kind, *_ in calls} == {"world", "magic", "creature", "character", "timeline"}
+    # Top-K is the §4.8.2 default, and the per-body cap keeps the group in budget.
+    assert {k for _, _, k, _ in calls} == {context.RETRIEVAL_TOP_K}
+    kinds = {body["type"] for body in captured["inputs"]["retrieved_canon"]}
+    assert {"world", "magic", "creature", "character", "timeline"} <= kinds
+    assert "magic body" in {body["text"] for body in captured["inputs"]["retrieved_canon"]}
 
 
 def test_all_agents_reachable(monkeypatch):
-    monkeypatch.setattr(tasks, "retrieve", lambda *a, **k: [])
+    monkeypatch.setattr("app.services.context.retrieve", lambda *a, **k: [])
     invoke, _ = _capture_invoke()
     tasks.brief_coach("x", invoke=invoke)
     tasks.world_and_cast_builder("x", novel_id=1, invoke=invoke)
@@ -195,3 +243,43 @@ def test_brief_coach_does_not_mutate_the_cached_prose_defaults():
 
     captured["inputs"]["prose_config"]["pov"] = "mutated"
     assert defaults == before
+
+
+# ---------------------------------------------------------------------------
+# T-067 / D-T066-3 — the publication advisor is a downstream (novel-scoped) run.
+#
+# It used to call ``run_agent`` with ``{"instruction": ...}`` only, so stage 7
+# received no compact context and its ``AgentRun.input_manifest`` stayed NULL
+# (REQ-045 covers stages 2–7).
+# ---------------------------------------------------------------------------
+
+
+def test_publication_readiness_advisor_declares_novel_id_for_the_worker():
+    """The worker forwards ``novel_id`` only to tasks whose signature has it."""
+    assert "novel_id" in inspect.signature(tasks.publication_readiness_advisor).parameters
+
+
+def test_publication_readiness_advisor_assembles_context_and_manifest(empty_db, monkeypatch):
+    """Stage 7 goes through the same context assembly as stages 2–6."""
+    from app.db.models import Novel
+    from app.services import context
+
+    monkeypatch.setattr(context, "retrieve", lambda *args, **kwargs: [])
+    with Session(empty_db) as session:
+        session.add(Novel(id=5, owner_id="advisor-owner", title="The Drowned Court", genre="epic fantasy"))
+        session.commit()
+
+    invoke, captured = _capture_invoke()
+    result = tasks.publication_readiness_advisor("list the gaps in my package", novel_id=5, invoke=invoke)
+
+    inputs = captured["inputs"]
+    assert inputs["instruction"] == "list the gaps in my package"
+    assert "title: The Drowned Court" in inputs["context_digest"]
+    assert "genre: epic fantasy" in inputs["context_digest"]
+    assert inputs["context_contract"]
+    manifest = result[tasks.INPUT_MANIFEST_KEY]
+    assert manifest["agent_id"] == "publication_readiness_advisor"
+    assert manifest["novel_id"] == 5
+    assert manifest["mode"] is None
+    assert manifest["chapter_id"] is None
+

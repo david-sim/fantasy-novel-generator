@@ -1,5 +1,5 @@
 from app.agents.prompts import get_prose_defaults
-from app.agents.runner import build_context_manifest, build_system_prompt, render_template, run_agent
+from app.agents.runner import build_run_manifest, build_system_prompt, render_template, run_agent
 
 
 def test_render_template_dot_paths():
@@ -19,8 +19,8 @@ def test_build_system_prompt_includes_rules_and_resolves_pov():
     assert pd["pov"] in prompt
 
 
-def test_build_context_manifest_scopes():
-    m = build_context_manifest("drafting_partner", "write a scene", selected_text="The door", retrieved_canon={"magic": "ice only"}, prose_config=get_prose_defaults(), exclusions=["character X"])
+def test_build_run_manifest_scopes():
+    m = build_run_manifest("drafting_partner", "write a scene", selected_text="The door", retrieved_canon={"magic": "ice only"}, prose_config=get_prose_defaults(), exclusions=["character X"])
     assert m["agent_id"] == "drafting_partner"
     assert m["instruction"] == "write a scene"
     assert m["selected_text"] == "The door"

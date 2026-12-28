@@ -1,4 +1,4 @@
-from app.agents.prompts import agent_ids, get_agent, get_shared_rules, load_prompts, get_system_prompt, get_prose_defaults
+from app.agents.prompts import agent_ids, get_agent, get_context_contract, get_context_contract_version, get_shared_rules, load_prompts, get_system_prompt, get_prose_defaults
 
 REQUIRED_AGENT_KEYS = {"name", "stages", "purpose", "allowed", "forbidden", "skills", "inputs", "output_schema", "guardrails"}
 
@@ -66,6 +66,43 @@ def test_drafting_partner_prose_constraints():
     assert "retrieved_canon" in dp["inputs"]
     for key in ("pov_used", "tense_used", "length_check"):
         assert key in dp["output_schema"], f"drafting_partner output_schema missing {key}"
+
+
+# ---------------------------------------------------------------------------
+# ADR-020 (§4.8.2): the versioned do-not-re-ask / flag-conflict contract.
+# ---------------------------------------------------------------------------
+
+
+def test_prompts_version_bumped_for_the_context_contract():
+    assert load_prompts()["version"] == "0.6"
+
+
+def test_context_contract_is_versioned_config_not_inline_code():
+    contract = load_prompts()["context_contract"]
+    assert isinstance(contract, dict) and contract["version"]
+    for phrase in ("Do not re-ask", "genuinely open questions", "flag the conflict"):
+        assert phrase in contract["text"], phrase
+    assert get_context_contract() == contract["text"]
+    assert get_context_contract_version() == contract["version"]
+
+
+def test_established_facts_shared_rule_present():
+    rules = get_shared_rules()
+    assert len(rules) >= 11
+    assert any("never re-ask" in rule.lower() and "established" in rule.lower() for rule in rules)
+
+
+def test_downstream_agents_declare_the_compact_inputs():
+    for agent_id in ("world_and_cast_builder", "story_architect", "drafting_partner", "story_editor"):
+        inputs = get_agent(agent_id)["inputs"]
+        assert "context_digest" in inputs, agent_id
+        assert "context_contract" in inputs, agent_id
+        # The full-body inputs the compact context replaces are gone.
+        assert not {"approved_brief", "approved_canon", "approved_plan"} & set(inputs), agent_id
+    # The coach gets the contract only: its fields already carry the facts.
+    brief_inputs = get_agent("brief_coach")["inputs"]
+    assert "context_contract" in brief_inputs
+    assert "context_digest" not in brief_inputs
 
 def test_drafting_partner_typed_retrieval_skills():
     names = {s["name"] for s in get_agent("drafting_partner")["skills"]}

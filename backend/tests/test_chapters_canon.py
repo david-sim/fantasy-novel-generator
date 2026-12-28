@@ -444,7 +444,7 @@ def _capture_invoke():
 def test_tasks_seed_manuscript_context_from_chapter(novel, engine_, monkeypatch):
     from app.agents import tasks
 
-    monkeypatch.setattr(tasks, "retrieve", lambda *a, **k: [])
+    monkeypatch.setattr("app.services.context.retrieve", lambda *a, **k: [])
     monkeypatch.setattr("app.db.models.engine", engine_)
     monkeypatch.setattr("app.services.artifacts.engine", engine_)
     with Session(engine_) as session:
@@ -457,6 +457,11 @@ def test_tasks_seed_manuscript_context_from_chapter(novel, engine_, monkeypatch)
     tasks.drafting_partner("continue", novel_id=novel, chapter_id=chapter_id, invoke=invoke)
     assert captured["inputs"]["manuscript_context"] == "Chapter one prose."
     assert captured["inputs"]["chapter_id"] == chapter_id
+    # ADR-020: the rest of the context is the compact digest + contract, and the
+    # chapter arrives as a bounded excerpt (never the whole artifact dump).
+    assert captured["inputs"]["context_contract"]
+    assert "approved_plan" not in captured["inputs"]
+    assert "approved_canon" not in captured["inputs"]
 
     # Per-chapter review: the editor sees that chapter's text and provenance.
     tasks.story_editor("continuity", novel_id=novel, chapter_id=chapter_id, invoke=invoke)

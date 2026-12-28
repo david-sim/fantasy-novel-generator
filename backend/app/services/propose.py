@@ -8,9 +8,9 @@ instruction string for a stage from **owner/project data only**:
 2. **Approved upstream artifacts** — a compact *context manifest* naming, not
    inlining, what is attached: `brief` ✓; `canon` ✓ (record count + names);
    `plan` ✓ (chapter-slot count + titles). The full bodies are NOT copied here;
-   they reach the run via ``tasks._approved_context`` at execution time
-   (§4.5). Naming-not-inlining keeps the prompt short and avoids embedding
-   untrusted canon text into the user-editable field (NFR-006).
+   they reach the run via ``app.services.context.build_context_manifest`` at
+   execution time (§4.5/§4.8.2). Naming-not-inlining keeps the prompt short and
+   avoids embedding untrusted canon text into the user-editable field (NFR-006).
 3. **Selected chapter** (draft/review stages only) — the slot's title, POV,
    tense, word target and goal/obstacle/outcome, plus whether the chapter's
    existing content is attached as manuscript context.

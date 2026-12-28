@@ -14,7 +14,7 @@
  * This module is pure (no React, no fetch) so the selection model is unit
  * testable under `node --test` and shared by the shell, nav and tests.
  */
-import type { CanonRecordOut, ChapterOut, Stage } from "./api";
+import type { CanonRecordOut, CharacterOut, ChapterOut, CreatureOut, RecordStatus, Stage } from "./api";
 
 export type SectionKind = "stage" | "chapter" | "character" | "creature" | "canon";
 
@@ -155,3 +155,104 @@ export const STAGE_SECTION_TITLES = {
   creatures: "Creatures",
   canon: "World & Cast",
 } as const;
+
+/* --------------------------------------------------------------------------
+ * World & Cast overview model (DESIGN_SPEC §3.18, UI-ADR-14, ADR-022,
+ * REQ-049). Selecting the `world_and_cast` stage shows this overview IN
+ * ADDITION to the agent panel. The model is derived purely from the
+ * already-fetched `GET /novels/{id}` detail — zero fetches, zero runs on
+ * selection (REQ-031) — and every row carries the `?section=` key of its
+ * detail view so the links stay shell-routable (REQ-037/042).
+ * ------------------------------------------------------------------------ */
+
+/** One overview row: name / type / status / content preview → detail link. */
+export interface WorldCastOverviewRow {
+  kind: "character" | "creature" | "canon";
+  /** Numeric record id (as the `?section=` id part). */
+  id: number;
+  name: string;
+  /** Role (characters), species (creatures), record_type (canon). */
+  type: string | null;
+  status: RecordStatus | null;
+  /** Truncated first-line content preview; null when the body is empty. */
+  preview: string | null;
+}
+
+/** The three overview blocks with canon grouped by record type (§3.16). */
+export interface WorldCastOverviewModel {
+  characters: WorldCastOverviewRow[];
+  creatures: WorldCastOverviewRow[];
+  canonGroups: { recordType: string; rows: WorldCastOverviewRow[] }[];
+  /** Total rows across the blocks — drives the all-empty state copy. */
+  total: number;
+}
+
+/**
+ * First non-empty line of a record body, truncated to `maxChars` with an
+ * ellipsis — the overview preview (§3.18 "truncated first line/snippet").
+ */
+export function firstLinePreview(value: string | null | undefined, maxChars = 120): string | null {
+  if (typeof value !== "string") return null;
+  const line = value
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find((part) => part.length > 0);
+  if (!line) return null;
+  return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;
+}
+
+/**
+ * Build the overview model from the novel detail's typed record lists.
+ * Missing/absent lists degrade to empty blocks (REQ-043 empty states) —
+ * this function never fetches and never starts a run.
+ */
+export function buildWorldCastOverview(detail: {
+  characters?: CharacterOut[] | null;
+  creatures?: CreatureOut[] | null;
+  canon_records?: CanonRecordOut[] | null;
+}): WorldCastOverviewModel {
+  const characters: WorldCastOverviewRow[] = (detail.characters ?? []).map((character) => ({
+    kind: "character",
+    id: character.id,
+    name: character.name,
+    type: character.role?.trim() || null,
+    status: character.status ?? null,
+    preview:
+      firstLinePreview(character.backstory) ??
+      firstLinePreview(character.arc_summary) ??
+      firstLinePreview(character.personality),
+  }));
+  const creatures: WorldCastOverviewRow[] = (detail.creatures ?? []).map((creature) => ({
+    kind: "creature",
+    id: creature.id,
+    name: creature.name,
+    type: creature.species_type?.trim() || null,
+    status: creature.status ?? null,
+    preview:
+      firstLinePreview(creature.lore_description) ??
+      firstLinePreview(creature.ecology) ??
+      firstLinePreview(creature.magical_traits),
+  }));
+  const canonRows: WorldCastOverviewRow[] = (detail.canon_records ?? []).map((record) => ({
+    kind: "canon",
+    id: record.id,
+    name: record.name,
+    type: record.record_type?.trim() || null,
+    status: record.status ?? null,
+    preview: firstLinePreview(record.content),
+  }));
+  const groupedByType = groupCanonByType(
+    canonRows.map((row) => ({ ...row, record_type: row.type ?? "" }))
+  );
+  const canonGroups = groupedByType.map((group) => ({
+    recordType: group.recordType,
+    rows: group.records.map((item) => canonRows.find((row) => row.id === item.id) ?? null)
+      .filter((row): row is WorldCastOverviewRow => row !== null),
+  }));
+  return {
+    characters,
+    creatures,
+    canonGroups,
+    total: characters.length + creatures.length + canonRows.length,
+  };
+}

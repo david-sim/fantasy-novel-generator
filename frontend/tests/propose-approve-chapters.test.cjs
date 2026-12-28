@@ -198,7 +198,7 @@ test("accepted artifact is visible before Approve enables (REQ-038/042, §3.14)"
   assert.match(panelSource, /getAcceptedArtifact\(novelId, artifactKind, token\)/);
   assert.match(
     panelSource,
-    /onAccepted: \(versionNumber, content\) => \{[\s\S]*?void onStagesChanged\?\.\(\);/
+    /onAccepted: \(versionNumber, content, artifactId\) => \{[\s\S]*?void onStagesChanged\?\.\(\);/
   );
   // Accept writes stage-scoped provenance so the two review stages gate apart.
   assert.match(panelSource, /stageType: stage\.stage_type,/);
