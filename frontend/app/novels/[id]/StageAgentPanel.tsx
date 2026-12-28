@@ -7,6 +7,7 @@ import {
   agentDisplayName,
   approveGateFor,
   approveStage,
+  buildAnsweredQuestionsInstruction,
   createAgentRun,
   getAcceptedArtifact,
   getAgentRun,
@@ -17,6 +18,7 @@ import {
   normalizeBriefCoachResult,
   normalizeGenericResult,
   normalizeReadinessChecklist,
+  normalizeStoryEditorFindings,
   normalizeWorldCastProposals,
   persistAcceptedArtifact,
   updateChapter,
@@ -299,13 +301,96 @@ function NoteList({ heading, items }: { heading: string; items: string[] }) {
   );
 }
 
+/**
+ * The panel's single explicit enqueue path, handed to result views (T-057).
+ * `submit` runs the SAME one-POST path as the Ask button (`handleAsk` →
+ * `createAgentRun`); views never call the API directly and nothing auto-runs
+ * (REQ-031). Null in read-only views (the accepted-artifact tab), so the
+ * answer loop only appears on live run results.
+ */
+interface AskWithAnswers {
+  submit: (instruction: string) => void | Promise<void>;
+  /** True while a run is submitting/active — never enqueue a second one. */
+  busy: boolean;
+  agentName: string;
+}
+
+/**
+ * "Answer these" box shared by the question-returning agents (T-057 fix 1):
+ * a labelled textarea for the author's answers plus ONE "Ask with my answers"
+ * button that enqueues exactly one follow-up run through `ask.submit`, with
+ * the author's answers as the instruction and the original questions kept as
+ * visible context (`buildAnsweredQuestionsInstruction`). Nothing runs until
+ * the author presses the button.
+ */
+function AnswerQuestions({
+  heading,
+  hint,
+  questions,
+  ask,
+  purpose,
+}: {
+  heading: string;
+  hint: string;
+  questions: string[];
+  ask: AskWithAnswers;
+  purpose: string;
+}) {
+  const fieldId = useId();
+  const [answers, setAnswers] = useState("");
+  const trimmed = answers.trim();
+  return (
+    <div
+      role="group"
+      aria-label={heading}
+      className="mt-3 rounded border border-indigo-200 bg-indigo-50/60 p-3"
+    >
+      <label htmlFor={fieldId} className="block text-sm font-medium text-gray-700">
+        {heading} — your answers
+      </label>
+      <textarea
+        id={fieldId}
+        rows={4}
+        value={answers}
+        onChange={(event) => setAnswers(event.target.value)}
+        aria-describedby={`${fieldId}-hint`}
+        placeholder="Answer each question, one per line…"
+        disabled={ask.busy}
+        className="mt-1 w-full rounded border border-gray-300 bg-white px-3 py-2 text-sm leading-relaxed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+      />
+      <p id={`${fieldId}-hint`} className="mt-1 text-xs text-gray-600">
+        {hint}
+      </p>
+      <div className="mt-2 flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          disabled={ask.busy || trimmed === ""}
+          aria-label={`Ask ${ask.agentName} with my answers`}
+          onClick={() => void ask.submit(buildAnsweredQuestionsInstruction(questions, answers, purpose))}
+          className="rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
+        >
+          {ask.busy ? "Working…" : "Ask with my answers"}
+        </button>
+        {trimmed === "" && !ask.busy && (
+          <span className="text-xs text-gray-500">
+            Write an answer to enable the follow-up request.
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** brief_coach — clarifying questions, enhanced-brief candidate, changes. */
 function BriefCoachView({
   result,
   accept,
+  ask,
 }: {
   result: Record<string, unknown> | null;
   accept: AcceptContext | null;
+  /** Explicit answer→re-ask enqueue for live runs; null in read-only views. */
+  ask: AskWithAnswers | null;
 }) {
   const data = useMemo(() => normalizeBriefCoachResult(result), [result]);
   const [discarded, setDiscarded] = useState(false);
@@ -334,6 +419,20 @@ function BriefCoachView({
   return (
     <div className="mt-4">
       <NoteList heading="Clarifying questions" items={data.questions} />
+
+      {/* Questions-only deadlock fix (T-057): when the run returned clarifying
+          questions but no enhanced brief yet, the author gets an explicit
+          answer field + a single "Ask with my answers" enqueue — the Accept
+          bar below only appears once a brief candidate exists. */}
+      {ask !== null && data.questions.length > 0 && data.briefFields.length === 0 && (
+        <AnswerQuestions
+          heading="Answer the questions"
+          hint="Answer these, then ask again to get your enhanced brief — nothing runs until you press the button."
+          questions={data.questions}
+          ask={ask}
+          purpose="Use my answers to produce the enhanced brief now."
+        />
+      )}
 
       {data.briefFields.length > 0 && (
         <div className="mt-4 rounded border border-gray-200 bg-gray-50 p-3">
@@ -429,9 +528,12 @@ function BriefCoachView({
 function WorldCastView({
   result,
   accept,
+  ask,
 }: {
   result: Record<string, unknown> | null;
   accept: AcceptContext | null;
+  /** Explicit answer→re-ask enqueue for live runs; null in read-only views. */
+  ask: AskWithAnswers | null;
 }) {
   const data = useMemo(() => normalizeWorldCastProposals("run", result), [result]);
   const [addedIds, setAddedIds] = useState<ReadonlySet<string>>(new Set());
@@ -564,6 +666,18 @@ function WorldCastView({
 
       <NoteList heading="Proposed relationship changes (provisional)" items={data.relationshipChanges} />
 
+      {/* Answer-loop parity (T-057): collect every record's open questions so
+          the author can answer them and re-ask in one explicit action. */}
+      {ask !== null && data.records.some((record) => record.openQuestions.length > 0) && (
+        <AnswerQuestions
+          heading="Answer the open questions"
+          hint="Answer these, then ask again to refine the world and cast — nothing runs until you press the button."
+          questions={data.records.flatMap((record) => record.openQuestions)}
+          ask={ask}
+          purpose="Use my answers to resolve the open questions in your proposals."
+        />
+      )}
+
       <p aria-live="polite" className="contents">
         {notice && <span className="mt-2 block rounded bg-green-50 px-3 py-2 text-sm text-green-800">{notice}</span>}
       </p>
@@ -580,9 +694,12 @@ function WorldCastView({
 function StoryArchitectView({
   result,
   accept,
+  ask,
 }: {
   result: Record<string, unknown> | null;
   accept: AcceptContext | null;
+  /** Explicit answer→re-ask enqueue for live runs; null in read-only views. */
+  ask: AskWithAnswers | null;
 }) {
   const data = useMemo(() => normalizeArchitectOutline("run", result), [result]);
   const hasBody =
@@ -689,6 +806,17 @@ function StoryArchitectView({
       <NoteList heading="Risks & pacing flags" items={data.risks} />
       <NoteList heading="Assumptions to confirm" items={data.assumptions} />
       <NoteList heading="Open questions" items={data.openQuestions} />
+
+      {/* Answer-loop parity (T-057): open questions feed the next plan pass. */}
+      {ask !== null && data.openQuestions.length > 0 && (
+        <AnswerQuestions
+          heading="Answer the open questions"
+          hint="Answer these, then ask again to refine the plan — nothing runs until you press the button."
+          questions={data.openQuestions}
+          ask={ask}
+          purpose="Use my answers to refine the plan."
+        />
+      )}
 
       {accept ? (
         <AcceptBar
@@ -802,6 +930,7 @@ function ResultRegion({
   mode,
   result,
   accept,
+  ask,
   novelId,
   targetChapter = null,
   onChapterSaved,
@@ -813,6 +942,9 @@ function ResultRegion({
   /** Null while rehydrating saved work (nothing left to accept) or when the
    * served stage has no artifact kind to persist. */
   accept: AcceptContext | null;
+  /** Explicit answer→re-ask enqueue (T-057). Null for the read-only accepted
+   * snapshot, so the answer loop never appears on saved artifacts. */
+  ask: AskWithAnswers | null;
   /** Novel the chapter insert persists into (PATCH /api/novels/{id}/chapters). */
   novelId: number;
   /** Chapter the run targeted (§3.15): Insert persists into this slot only. */
@@ -822,11 +954,11 @@ function ResultRegion({
 }) {
   switch (agentId) {
     case "brief_coach":
-      return <BriefCoachView result={result} accept={accept} />;
+      return <BriefCoachView result={result} accept={accept} ask={ask} />;
     case "world_and_cast_builder":
-      return <WorldCastView result={result} accept={accept} />;
+      return <WorldCastView result={result} accept={accept} ask={ask} />;
     case "story_architect":
-      return <StoryArchitectView result={result} accept={accept} />;
+      return <StoryArchitectView result={result} accept={accept} ask={ask} />;
     case "drafting_partner":
       // Insert now persists per chapter via PATCH /chapters/{id}
       // (ARCHITECTURE §4.7.4, UI-ADR-9 — fixes the local-only insert defect).
@@ -839,7 +971,10 @@ function ResultRegion({
           onSaved={onChapterSaved}
         />
       );
-    case "story_editor":
+    case "story_editor": {
+      // Answer-loop parity (T-057): the editor's author-facing queries become
+      // answerable too — one explicit re-ask carries the replies forward.
+      const queries = ask !== null ? normalizeStoryEditorFindings(runId, result).queries : [];
       return (
         <div className="mt-4">
           {accept && (
@@ -865,8 +1000,18 @@ function ResultRegion({
             </p>
           )}
           <StoryEditorResults runId={runId} mode={mode} result={result} />
+          {ask !== null && queries.length > 0 && (
+            <AnswerQuestions
+              heading="Answer the queries"
+              hint="Answer these, then ask again so the next pass can judge with your replies in mind — nothing runs until you press the button."
+              questions={queries}
+              ask={ask}
+              purpose="Use my answers to your review queries on the next pass."
+            />
+          )}
         </div>
       );
+    }
     case "publication_readiness_advisor":
       return <ReadinessView result={result} accept={accept} />;
     default:
@@ -1344,6 +1489,22 @@ export default function StageAgentPanel({
   const busy = submitting || runStatus === "queued" || runStatus === "running";
   const displayName = typeof agentId === "string" ? agentDisplayName(agentId) : null;
 
+  // Explicit answer→re-ask enqueue handed to the result views (T-057 fix 1).
+  // `submit` mirrors an edited instruction into the field and routes through
+  // the single `handleAsk` POST path — no second call site, no auto-run.
+  const askWithAnswers: AskWithAnswers | null =
+    typeof agentId === "string"
+      ? {
+          submit: (next: string) => {
+            setInstruction(next);
+            if (prefillState === "prefilled") setPrefillState("idle");
+            return handleAsk(next);
+          },
+          busy,
+          agentName: displayName ?? "the agent",
+        }
+      : null;
+
   const pollOnce = useCallback(
     async (id: string, requestedMode: string | null) => {
       try {
@@ -1376,8 +1537,14 @@ export default function StageAgentPanel({
     [stopPolling]
   );
 
-  async function handleAsk() {
+  async function handleAsk(overrideInstruction?: string) {
     if (typeof agentId !== "string") return;
+    // The editable field's current text is submitted; the answer-loop follow-up
+    // ("Ask with my answers", T-057) passes its composed instruction as an
+    // explicit override. Either way this is the ONE run-POST path, and it only
+    // runs from a direct button press (REQ-031).
+    const requestInstruction = (overrideInstruction ?? instruction).trim();
+    if (requestInstruction === "") return;
     setActionError(null);
     setNotice(null);
     setSubmitting(true);
@@ -1389,7 +1556,7 @@ export default function StageAgentPanel({
         novelId,
         {
           agent_id: agentId,
-          instruction: instruction.trim(),
+          instruction: requestInstruction,
           mode: mode ?? null,
           selected_text: selectedText.trim() ? selectedText : null,
           // Per-chapter targeting (REQ-040/041): draft/review runs carry the
@@ -1795,6 +1962,7 @@ export default function StageAgentPanel({
               mode={runMode}
               result={runResult}
               accept={acceptContext}
+              ask={askWithAnswers}
               novelId={novelId}
               targetChapter={chapterScoped ? targetChapter : null}
               onChapterSaved={() => void onChaptersChanged?.()}
@@ -1858,6 +2026,7 @@ export default function StageAgentPanel({
                         mode={null}
                         result={acceptedSnapshot.content}
                         accept={null}
+                        ask={null}
                         novelId={novelId}
                         targetChapter={null}
                       />

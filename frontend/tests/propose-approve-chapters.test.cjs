@@ -122,8 +122,13 @@ test("prefilled instruction is author-editable and the edited text is submitted"
   assert.match(panelSource, /Preparing proposal instruction…/);
   assert.match(panelSource, /spellCheck/);
   assert.match(panelSource, /onChange=\{\(event\) => \{\s*setInstruction\(event\.target\.value\)/);
-  // The submitted body is the field's current (possibly edited) text.
-  assert.match(panelSource, /instruction: instruction\.trim\(\),/);
+  // The submitted body is the field's current (possibly edited) text — via the
+  // override-aware resolve, which defaults to the field (T-057 answer loop).
+  assert.match(
+    panelSource,
+    /const requestInstruction = \(overrideInstruction \?\? instruction\)\.trim\(\);/
+  );
+  assert.match(panelSource, /instruction: requestInstruction,/);
   // Prefill failure falls back to the editable empty field (role=alert).
   assert.match(panelSource, /prefillError && \(\s*<span role="alert"/);
 });

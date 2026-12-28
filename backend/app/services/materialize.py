@@ -230,9 +230,14 @@ def _character_values(record: dict) -> dict[str, Any]:
     attrs = _record_attributes(record)
     abilities = attrs.get("abilities")
     arc = _clean_text(attrs.get("arc_summary")) or _clean_text(attrs.get("arc"))
+    # The UI's accepted canon document carries the record body in ``content``
+    # (world_and_cast_builder emits {type, name, content, ...}); fall back to
+    # it so a materialized Character is never navigable-but-empty, mirroring
+    # the creature -> lore_description fallback below.
+    backstory = _clean_text(attrs.get("backstory")) or _flatten_text(record.get("content"))
     return {
         "role": _clean_text(attrs.get("role")) or _clean_text(attrs.get("role_type")),
-        "backstory": _clean_text(attrs.get("backstory")),
+        "backstory": backstory,
         "personality": _clean_text(attrs.get("personality")),
         "abilities": _flatten_text(abilities) if abilities is not None else None,
         "arc_summary": arc,

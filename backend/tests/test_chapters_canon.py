@@ -268,6 +268,118 @@ def test_canon_records_feed_novel_detail_and_gate(novel, engine_):
 
 
 # ---------------------------------------------------------------------------
+# T-058 (REQ-042/043): full World-and-Cast "Add to canon" path.
+#
+# Simulates exactly what the frontend sends: StageAgentPanel WorldCastView
+# creates the `canon` container via POST /novels/{id}/artifacts, then writes
+# the accepted document via POST /artifacts/{id}/versions with the
+# persistAcceptedArtifact body (origin "agent", approval_status
+# "provisional", source_context {run_id, stage_type}). The document is the
+# shape ``canonDocument`` serializes — records whose body prose lives in
+# ``content`` and whose ``type`` follows the agent output schema
+# (character / creature / place / ...). Every typed row materialized must come
+# back on GET /novels/{id} so the left nav lists them and the center panel
+# can open the detail.
+# ---------------------------------------------------------------------------
+
+
+def _ui_accept_version(artifact_id: int, records: list[dict], run_id: str):
+    document = {"records": records}
+    return client.post(
+        f"/api/artifacts/{artifact_id}/versions",
+        json={
+            "content": json.dumps(document),
+            "origin": "agent",
+            "approval_status": "provisional",
+            "source_context": {"run_id": run_id, "stage_type": "world_and_cast"},
+        },
+    )
+
+
+def test_world_and_cast_accept_materializes_navigable_records(novel):
+    created = client.post(f"/api/novels/{novel}/artifacts", json={"kind": "canon"})
+    assert created.status_code == 201, created.text
+    artifact_id = created.json()["id"]
+
+    first = [
+        {
+            "name": "Mara",
+            "type": "character",
+            "content": "Stablehand turned courier.",
+            "suggested_status": "provisional",
+            "confidence": "medium",
+            "relationships": ["apprentice of Bryn"],
+            "open_questions": ["Does she know the egg's origin?"],
+        },
+        # Agent-emitted types can arrive capitalized; the mapping must hold.
+        {
+            "name": "Vermithrax",
+            "type": "Creature",
+            "content": "A ridge-back drake guarding the high passes.",
+            "suggested_status": "proposed",
+            "confidence": "high",
+            "relationships": [],
+            "open_questions": [],
+        },
+        {
+            "name": "Ember Court",
+            "type": "place",
+            "content": "Seat of the exiled court.",
+            "suggested_status": "provisional",
+            "confidence": "medium",
+            "relationships": [],
+            "open_questions": [],
+        },
+    ]
+    response = _ui_accept_version(artifact_id, first, "run-wc-1")
+    assert response.status_code == 201, response.text
+    assert response.json()["materialized"] == {
+        "characters": 1,
+        "creatures": 1,
+        "canon_records": 1,
+    }
+
+    detail = client.get(f"/api/novels/{novel}")
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    mara = next(c for c in body["characters"] if c["name"] == "Mara")
+    # The record body must survive into the row — a navigable Character that
+    # renders empty in the center detail is a broken accept.
+    assert mara["backstory"] == "Stablehand turned courier."
+    drake = next(c for c in body["creatures"] if c["name"] == "Vermithrax")
+    assert drake["lore_description"] == "A ridge-back drake guarding the high passes."
+    court = next(r for r in body["canon_records"] if r["name"] == "Ember Court")
+    assert court["record_type"] == "place"
+    assert court["provenance"] == "agent"
+    assert court["status"] == "provisional"
+    assert court["artifact_version_id"] == response.json()["id"]
+
+    # Second "Add to canon" click (WorldCastView re-sends the accumulated
+    # document): rows upsert — no duplicates, the new record appears.
+    response2 = _ui_accept_version(
+        artifact_id,
+        first
+        + [
+            {
+                "name": "Bryn",
+                "type": "character",
+                "content": "Retired warden, Mara's mentor.",
+                "suggested_status": "provisional",
+                "confidence": "high",
+                "relationships": [],
+                "open_questions": [],
+            }
+        ],
+        "run-wc-1",
+    )
+    assert response2.status_code == 201, response2.text
+    body2 = client.get(f"/api/novels/{novel}").json()
+    assert {c["name"] for c in body2["characters"]} == {"Mara", "Bryn"}
+    assert {c["name"] for c in body2["creatures"]} == {"Vermithrax"}
+    assert {r["name"] for r in body2["canon_records"]} == {"Ember Court"}
+
+
+# ---------------------------------------------------------------------------
 # Owner-scoped CRUD for typed canon (REQ-043)
 # ---------------------------------------------------------------------------
 

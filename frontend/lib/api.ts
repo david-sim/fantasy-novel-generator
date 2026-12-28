@@ -1000,6 +1000,64 @@ export function hasDedicatedRenderer(agentId: string): boolean {
   return Object.prototype.hasOwnProperty.call(AGENT_RESULT_RENDERERS, agentId);
 }
 
+/* --------------------------------------------------------------------------
+ * Answer-loop + chapter-section helpers (T-057 UX fixes). Pure, exported and
+ * unit-tested under `node --test` — the .tsx views consume these, they never
+ * re-implement the rules inline.
+ * ------------------------------------------------------------------------ */
+
+/**
+ * Compose the follow-up instruction for an explicit "Ask with my answers"
+ * press: the author's answers lead (they ARE the instruction), the questions
+ * the agent asked ride along as visible context, and `purpose` names what the
+ * next pass should do with them.
+ */
+export function buildAnsweredQuestionsInstruction(
+  questions: readonly string[],
+  answers: string,
+  purpose?: string
+): string {
+  const answerText = answers.trim();
+  const questionList = questions.map((question) => question.trim()).filter(Boolean);
+  if (questionList.length === 0) return answerText;
+  const closing = purpose?.trim() || "Use my answers in your next pass.";
+  return [
+    answerText,
+    "",
+    "Answering your questions:",
+    ...questionList.map((question) => `- ${question}`),
+    "",
+    closing,
+  ].join("\n");
+}
+
+/**
+ * Stage types at which chapter slots are expected in the Story Studio nav
+ * (T-057 fix 2): the Story Architect plans the grid from `story_design`
+ * onward; earlier stages (creative brief, world & cast) have no chapters yet.
+ */
+export const CHAPTER_EXPECTED_STAGES: readonly string[] = [
+  "story_design",
+  "draft",
+  "structural_review",
+  "editorial_passes",
+  "publication_preparation",
+  "final_checks",
+];
+
+/**
+ * Whether the Chapters section (left-nav group + center add-chapter hint)
+ * renders: once chapter slots exist, or from `story_design` onward while the
+ * grid is still being created. Hidden for early stages with no chapters.
+ */
+export function chapterSectionVisible(
+  chapterCount: number,
+  stageType: string | null | undefined
+): boolean {
+  if (chapterCount > 0) return true;
+  return typeof stageType === "string" && CHAPTER_EXPECTED_STAGES.includes(stageType);
+}
+
 /** Lifecycle status of one Story Studio workflow stage (backend `workflow.py`). */
 export type StageStatus = "locked" | "in_progress" | "needs_review" | "approved";/**
  * One Story Studio workflow stage as served by

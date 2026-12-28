@@ -32,6 +32,7 @@ import {
   getNovel,
   getStages,
   agentDisplayName,
+  chapterSectionVisible,
   humanizeIdentifier,
   type NovelDetail,
   type Stage,
@@ -169,6 +170,16 @@ function StudioShell({ novel, initialStages }: NovelStudioShellProps) {
     }
   }, [novelId]);
 
+  // StageAgentPanel calls `onStagesChanged` after every Accept (its persisted
+  // candidate may complete a stage artifact). Canon/plan Accepts additionally
+  // materialize typed rows server-side (ADR-014/015: Chapter slots,
+  // Character/Creature/CanonRecord), so re-read the novel detail here too —
+  // newly accepted records then appear in the left nav without a manual
+  // reload (REQ-042/043).
+  const refreshStagesAndDetail = React.useCallback(async () => {
+    await Promise.all([refreshStages(), refreshDetail()]);
+  }, [refreshStages, refreshDetail]);
+
   const ordered = React.useMemo(
     () => (stages ? [...stages].sort((a, b) => a.position - b.position) : null),
     [stages]
@@ -179,6 +190,14 @@ function StudioShell({ novel, initialStages }: NovelStudioShellProps) {
   const querySection = parseSection(searchParams.get("section"));
   const effective = querySection ?? defaultSection(ordered ?? []);
   const currentKey = effective ? sectionKey(effective) : null;
+
+  // Chapter-section gating (T-057 fix 2): the Chapters nav group and its
+  // center "Add chapter" empty state appear only once chapter slots exist or
+  // the author has reached story_design/draft or later. During Creative Brief
+  // and World & Cast with no chapters, the whole section is hidden.
+  const currentStageType =
+    effective && effective.kind === "stage" ? effective.id : null;
+  const showChapters = chapterSectionVisible(chapters.length, currentStageType);
 
   // Normalize the URL: missing/unknown `?section=` becomes the default key
   // (shallow replace — no server re-render, no progress-bar flash).
@@ -285,7 +304,7 @@ function StudioShell({ novel, initialStages }: NovelStudioShellProps) {
             novelId={novelId}
             stage={stage}
             stages={ordered ?? [stage]}
-            onStagesChanged={refreshStages}
+            onStagesChanged={refreshStagesAndDetail}
             chapters={chapters}
             focusedChapterId={focusedChapterId}
             onChaptersChanged={refreshDetail}
@@ -381,7 +400,7 @@ function StudioShell({ novel, initialStages }: NovelStudioShellProps) {
     chapters,
     focusedChapterId,
     detail,
-    refreshStages,
+    refreshStagesAndDetail,
     refreshDetail,
     dropSection,
   ]);
@@ -497,56 +516,58 @@ function StudioShell({ novel, initialStages }: NovelStudioShellProps) {
             </SidebarGroupContent>
           </SidebarGroup>
 
-          {/* ---- Chapters ---- */}
-          <SidebarGroup>
-            <SidebarGroupLabel>Chapters</SidebarGroupLabel>
-            <SidebarGroupAction
-              aria-label="Add chapter slot"
-              title="Add chapter slot"
-              onClick={() => setAddTarget("chapter")}
-            >
-              <span aria-hidden="true">+</span>
-            </SidebarGroupAction>
-            <SidebarGroupContent>
-              {chapters.length === 0 ? (
-                <p className="px-2 text-xs text-muted-foreground">
-                  No chapters yet — run the Story Architect or add one manually.
-                </p>
-              ) : (
-                <SidebarMenu aria-label="Chapters" onKeyDown={listKeydown}>
-                  {chapters.map((chapter) => {
-                    const isActive =
-                      effective?.kind === "chapter" && effective.id === String(chapter.id);
-                    return (
-                      <SidebarMenuItem key={chapter.id}>
-                        <SidebarMenuButton
-                          asChild
-                          isActive={isActive}
-                          tooltip={`Chapter ${chapter.chapter_number}`}
-                        >
-                          <a
-                            href={`${NOVEL_ID(novelId)}?section=chapter:${chapter.id}`}
-                            data-section-link
-                            aria-current={isActive ? "page" : undefined}
-                            onClick={(event) => {
-                              event.preventDefault();
-                              selectSection({ kind: "chapter", id: String(chapter.id) });
-                            }}
+          {/* ---- Chapters (hidden until slots exist or story_design/later) ---- */}
+          {showChapters && (
+            <SidebarGroup>
+              <SidebarGroupLabel>Chapters</SidebarGroupLabel>
+              <SidebarGroupAction
+                aria-label="Add chapter slot"
+                title="Add chapter slot"
+                onClick={() => setAddTarget("chapter")}
+              >
+                <span aria-hidden="true">+</span>
+              </SidebarGroupAction>
+              <SidebarGroupContent>
+                {chapters.length === 0 ? (
+                  <p className="px-2 text-xs text-muted-foreground">
+                    No chapters yet — run the Story Architect or add one manually.
+                  </p>
+                ) : (
+                  <SidebarMenu aria-label="Chapters" onKeyDown={listKeydown}>
+                    {chapters.map((chapter) => {
+                      const isActive =
+                        effective?.kind === "chapter" && effective.id === String(chapter.id);
+                      return (
+                        <SidebarMenuItem key={chapter.id}>
+                          <SidebarMenuButton
+                            asChild
+                            isActive={isActive}
+                            tooltip={`Chapter ${chapter.chapter_number}`}
                           >
-                            <span className="truncate text-sm">
-                              Ch {chapter.chapter_number}: {chapter.title || "Untitled"}
-                            </span>
-                          </a>
-                        </SidebarMenuButton>
-                        {/* Derived status label served by the backend (§4.7.4). */}
-                        <SidebarMenuBadge>{chapterStatusLabel(chapter)}</SidebarMenuBadge>
-                      </SidebarMenuItem>
-                    );
-                  })}
-                </SidebarMenu>
-              )}
-            </SidebarGroupContent>
-          </SidebarGroup>
+                            <a
+                              href={`${NOVEL_ID(novelId)}?section=chapter:${chapter.id}`}
+                              data-section-link
+                              aria-current={isActive ? "page" : undefined}
+                              onClick={(event) => {
+                                event.preventDefault();
+                                selectSection({ kind: "chapter", id: String(chapter.id) });
+                              }}
+                            >
+                              <span className="truncate text-sm">
+                                Ch {chapter.chapter_number}: {chapter.title || "Untitled"}
+                              </span>
+                            </a>
+                          </SidebarMenuButton>
+                          {/* Derived status label served by the backend (§4.7.4). */}
+                          <SidebarMenuBadge>{chapterStatusLabel(chapter)}</SidebarMenuBadge>
+                        </SidebarMenuItem>
+                      );
+                    })}
+                  </SidebarMenu>
+                )}
+              </SidebarGroupContent>
+            </SidebarGroup>
+          )}
 
           {/* ---- Characters ---- */}
           <SidebarGroup>
@@ -758,16 +779,19 @@ function StudioShell({ novel, initialStages }: NovelStudioShellProps) {
           {centerSection?.body}
 
           {/* Section empty states with inline Add (never displace the center). */}
-          {effective?.kind === "stage" && chapters.length === 0 && ordered !== null && (
-            <div className="mt-4">
-              <SectionEmptyState
-                label="Chapters"
-                emptyCopy="No chapters yet — run the Story Architect (Propose or Start) to generate a grid, or add a chapter slot manually."
-                addLabel="Add chapter"
-                onAdd={() => setAddTarget("chapter")}
-              />
-            </div>
-          )}
+          {showChapters &&
+            effective?.kind === "stage" &&
+            chapters.length === 0 &&
+            ordered !== null && (
+              <div className="mt-4">
+                <SectionEmptyState
+                  label="Chapters"
+                  emptyCopy="No chapters yet — run the Story Architect (Propose or Start) to generate a grid, or add a chapter slot manually."
+                  addLabel="Add chapter"
+                  onAdd={() => setAddTarget("chapter")}
+                />
+              </div>
+            )}
         </div>
       </SidebarInset>
 
