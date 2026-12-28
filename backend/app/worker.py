@@ -87,7 +87,12 @@ def run_agent_job(run_id: str, novel_id: int, agent_id: str, mode: str | None = 
                 )
                 return
         result = fn(**kwargs)
-        _update_agent_run(run_id, status="succeeded", result=result)
+        # The runner/provider contract returns {"result": <structured>,
+        # "usage": <usage>}. Persist the inner structured output so the API
+        # and frontend normalizers can read fields (clarifying_questions,
+        # enhanced_brief, options, ...) at the top level of AgentRun.result.
+        structured = result.get("result", result) if isinstance(result, dict) else result
+        _update_agent_run(run_id, status="succeeded", result=structured)
         usage = result.get("usage", {}) if isinstance(result, dict) else {}
         input_tokens = int(usage.get("input_tokens") or 0)
         output_tokens = int(usage.get("output_tokens") or 0)
