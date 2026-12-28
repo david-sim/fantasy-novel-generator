@@ -91,6 +91,9 @@ class Novel(Base):
     creatures: Mapped[List["Creature"]] = relationship(
         "Creature", back_populates="novel", cascade="all, delete-orphan"
     )
+    canon_records: Mapped[List["CanonRecord"]] = relationship(
+        "CanonRecord", back_populates="novel", cascade="all, delete-orphan"
+    )
     agent_runs: Mapped[List["AgentRun"]] = relationship(
         "AgentRun", back_populates="novel", cascade="all, delete-orphan"
     )
@@ -132,6 +135,18 @@ class Chapter(Base):
     beat_outline: Mapped[Optional[str]] = mapped_column(Text)    # plot beat notes
     content: Mapped[Optional[str]] = mapped_column(Text)         # generated markdown prose
     summary: Mapped[Optional[str]] = mapped_column(Text)         # short recap for continuity
+    # Chapter slot columns (v0.4 / ADR-014, docs/ARCHITECTURE.md §4.7.4):
+    # materialized from the accepted story_design plan grid by
+    # ``app.services.materialize.materialize_plan_slots`` and editable per
+    # chapter via PATCH /api/novels/{id}/chapters/{chapter_id}. All nullable:
+    # pre-existing or manually created rows may carry none of them, and
+    # ``chapter_number`` is the ordered slot index.
+    pov: Mapped[Optional[str]] = mapped_column(String(100))
+    tense: Mapped[Optional[str]] = mapped_column(String(100))
+    word_count_target: Mapped[Optional[int]] = mapped_column(Integer)
+    goal: Mapped[Optional[str]] = mapped_column(Text)
+    obstacle: Mapped[Optional[str]] = mapped_column(Text)
+    outcome: Mapped[Optional[str]] = mapped_column(Text)
     red_team_score: Mapped[Optional[int]] = mapped_column(Integer)  # 1-10 critique score
     red_team_notes: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
@@ -316,6 +331,25 @@ WORKFLOW_STAGE_STATUSES = ("locked", "in_progress", "needs_review", "approved")
 APPROVAL_DECISIONS = ("approved", "rejected")
 
 USAGE_LEDGER_STATUSES = ("reserved", "settled", "adjusted", "refunded")
+
+# Typed canon record categories for the non-character/creature world/cast
+# records materialized on canon acceptance (v0.4 / ADR-015,
+# docs/ARCHITECTURE.md §4.7.5). The list is advisory for validation/UI hints;
+# the column stays a free-form String so agents can propose new kinds without
+# a schema change. ``character``/``creature`` materialize into their own
+# tables and never appear as CanonRecord rows.
+CANON_RECORD_TYPES = (
+    "place",
+    "faction",
+    "magic_rule",
+    "timeline_event",
+    "terminology",
+    "relationship",
+    "knowledge",
+    "other",
+)
+
+CANON_RECORD_PROVENANCES = ("writer", "agent")
 
 
 class Series(Base):
@@ -562,4 +596,53 @@ class UsageLedgerEntry(Base):
         return (
             f"<UsageLedgerEntry id={self.id!r} provider={self.provider!r} "
             f"model={self.model!r} status={self.status!r}>"
+        )
+
+
+# ---------------------------------------------------------------------------
+# CanonRecord — v0.4 (ADR-015, docs/ARCHITECTURE.md §4.7.5) typed,
+# owner-scoped world/cast record for the non-character/creature categories.
+# ``character``/``creature`` proposals materialize into their own tables; every
+# other canon record (place/faction/magic_rule/...) lands here so it is
+# addressable, navigable and editable in the World & Cast left-nav section.
+# The single ``canon`` artifact remains the downstream-feed container.
+# ---------------------------------------------------------------------------
+
+class CanonRecord(Base):
+    __tablename__ = "canon_record"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    novel_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("novel.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    owner_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    record_type: Mapped[str] = mapped_column(String(100), nullable=False, default="other")
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    content: Mapped[Optional[str]] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(50), nullable=False, default="provisional")
+    provenance: Mapped[str] = mapped_column(String(50), nullable=False, default="writer")
+    # Version link back to the canon ArtifactVersion that materialized this
+    # record (nullable: manual ``writer`` records have no source artifact).
+    artifact_version_id: Mapped[Optional[int]] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    __table_args__ = (
+        UniqueConstraint("novel_id", "record_type", "name"),
+    )
+
+    # Relationships
+    novel: Mapped["Novel"] = relationship("Novel", back_populates="canon_records")
+
+    def __repr__(self) -> str:
+        return (
+            f"<CanonRecord id={self.id!r} novel_id={self.novel_id!r} "
+            f"record_type={self.record_type!r} name={self.name!r}>"
         )

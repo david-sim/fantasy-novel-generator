@@ -21,7 +21,6 @@ const api = require("../lib/api.ts");
 const PANEL_DIR = path.join(__dirname, "..", "app", "novels", "[id]");
 const read = (file) => fs.readFileSync(path.join(PANEL_DIR, file), "utf8");
 const panelSource = read("StageAgentPanel.tsx");
-const railSource = read("StageRail.tsx");
 const draftingSource = read("DraftingPanel.tsx");
 const reviewSource = read("ReviewPanel.tsx");
 
@@ -107,7 +106,7 @@ test("modes and defaults come from the served mapping, including the story_edito
 test("StageAgentPanel submits the served agent_id and keeps no agent constant (REQ-029/ADR-010)", () => {
   assert.match(panelSource, /const agentId = stage\.agent_id;/);
   assert.match(panelSource, /agent_id: agentId,/);
-  for (const source of [panelSource, railSource, draftingSource, reviewSource]) {
+  for (const source of [panelSource, draftingSource, reviewSource]) {
     assert.doesNotMatch(source, /const AGENT_ID\s*=/, "hardcoded AGENT_ID constant found");
   }
   // Drafting/Review modules are renderers now — no agent ids left in them.
@@ -131,12 +130,10 @@ test("per-agent renderers are keyed by agent_id and reuse the existing panels", 
   assert.doesNotMatch(panelSource, /const\s+STAGE_AGENT|stageToAgent|agentForStage/);
 });
 
-test("approve is gated to in_progress/needs_review in rail and panel (REQ-032)", () => {
+test("approve is gated to in_progress/needs_review in the panel (REQ-032)", () => {
   assert.match(panelSource, /export const APPROVABLE_STATUSES[^\n]*\["in_progress", "needs_review"\]/);
   assert.match(panelSource, /const canApprove = APPROVABLE_STATUSES\.includes\(stage\.status\)/);
   assert.match(panelSource, /!isLocked && canApprove &&/);
-  assert.match(railSource, /const canApprove = APPROVABLE_STATUSES\.includes\(stage\.status\)/);
-  assert.match(railSource, /\{canApprove && \(/);
 });
 
 test("locked stages explain the named prerequisite and render no actions (REQ-034)", () => {

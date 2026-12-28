@@ -123,7 +123,32 @@ def _artifacts_of_kind(session: Session, novel_id: int, kind: str) -> list[Artif
     )
 
 
-def resolve_approved_version_id(novel_id: int | None, kind: str | None, *, session: Session | None = None) -> int | None:
+def _stage_tagged_versions(session: Session, artifact: Artifact, stage_type: str) -> list[ArtifactVersion]:
+    """Versions whose Accept provenance names ``stage_type`` (ADR-016).
+
+    ``source_context`` carries ``{run_id, stage_type}``; highest version
+    number first.
+    """
+    rows = session.scalars(
+        select(ArtifactVersion)
+        .where(ArtifactVersion.artifact_id == artifact.id)
+        .order_by(ArtifactVersion.version_number.desc())
+    )
+    tagged: list[ArtifactVersion] = []
+    for version in rows:
+        context = version.source_context if isinstance(version.source_context, dict) else {}
+        if context.get("stage_type") == stage_type and version.content:
+            tagged.append(version)
+    return tagged
+
+
+def resolve_approved_version_id(
+    novel_id: int | None,
+    kind: str | None,
+    *,
+    stage_type: str | None = None,
+    session: Session | None = None,
+) -> int | None:
     """``ArtifactVersion`` primary key of the stage's accepted working version (ADR-012).
 
     Used at stage-approval time (ARCHITECTURE §4.5 step 2): resolve the kind's
@@ -136,6 +161,13 @@ def resolve_approved_version_id(novel_id: int | None, kind: str | None, *, sessi
     never at this stage's accepted candidate. Returns ``None`` when nothing of
     the kind has been accepted, so the caller can approve without recording.
 
+    ADR-016 ``stage_type`` scope: for a kind shared by several stages
+    (``review`` = ``structural_review`` + ``editorial_passes``) a supplied
+    ``stage_type`` restricts resolution to versions whose Accept provenance
+    names that stage, so approving ``editorial_passes`` records its *own*
+    review version, never ``structural_review``'s. Kinds with a single owning
+    stage are unaffected by the parameter.
+
     Novel scope is enforced by the artifact lookup, mirroring
     ``get_approved_artifact``. Pass an open ``session`` to reuse its
     connection/transaction; errors are not swallowed here because the caller
@@ -146,7 +178,13 @@ def resolve_approved_version_id(novel_id: int | None, kind: str | None, *, sessi
         return None
 
     def _lookup(active: Session) -> int | None:
+        scoped = stage_type is not None and len(KIND_OWNING_STAGES.get(kind, ())) > 1
         for artifact in reversed(_artifacts_of_kind(active, novel_id, kind)):
+            if scoped:
+                tagged = _stage_tagged_versions(active, artifact, stage_type)
+                if tagged:
+                    return tagged[0].id
+                continue
             version = _explicitly_approved_version(active, artifact) or current_version(active, artifact.id)
             if version is not None and version.content:
                 return version.id

@@ -1,13 +1,17 @@
 # Fantasy Novel Writing Studio — Design Specification
 
 **Status:** Draft for architecture
-**Version:** 0.3
+**Version:** 0.5
 **Date:** 2026-12-28
 **Product name:** Fantasy Novel Writing Studio (working title)
 **Related requirements:** [`REQUIREMENTS.md`](REQUIREMENTS.md), [`ARCHITECTURE.md`](ARCHITECTURE.md), [`../backend/app/agents/prompts.json`](../backend/app/agents/prompts.json)
 **Readiness:** **CONDITIONAL** — the product flow and conceptual design are suitable for architecture planning. Provider/retention, subscription economics, market, and operational targets remain architecture and launch decisions.
 
+> **Change (v0.5):** added §3.17 (shadcn/ui component mapping for the two-panel shell, stage workbench, status badges, command palettes, confirmations, manual CRUD forms, and loading states) and UI-ADR-11 (adopt shadcn/ui); see Architecture §4.7.7 and ADR-018.
+>
 > **Change (v0.3):** added §3.11 (Accept → persist → retrieve: the accept action calls the artifacts API instead of local state; artifact-kind contract; persist/error states), UI-ADR-4/5, a strict-mode note in §4.4 (ADR-011), and the accept→persist checklist items in §12.1.
+>
+> **Change (v0.4):** rewrote §2.2 (left-navigation panel + center work panel IA), added §3.12–§3.16 (the shell layout; Propose-first; approve-gate UI; per-chapter drafting/review; content sections with empty states + manual create/edit), UI-ADR-6–UI-ADR-10, and UX-redesign verification items in §12.1 (REQ-037–REQ-043).
 >
 > **Change (v0.2):** added §3.10 (Story Studio stage panel: stage-driven agent panel, per-agent candidate/findings rendering, locked-stage explanation, generalization of `DraftingPanel`/`ReviewPanel`), §4.5 (stage→agent mapping and stage state machine for REQ-029–REQ-036), UI-ADRs in §10, and a Story Studio UI verification checklist in §12.1.
 
@@ -35,17 +39,22 @@ Design principles:
 - **Account & Plan:** identity, subscription, usage, data export/deletion, and privacy notices.
 - **Help & Feedback:** writing-process guidance, product help, and product feedback. Product feedback must not automatically transmit manuscript material to a model provider.
 
-### 2.2 Project navigation
+### 2.2 Project navigation (left navigation panel + center work panel)
 
-The Story Studio shell contains:
+The Story Studio shell is **two fixed regions** — a persistent **left navigation panel** and a **center work panel** (REQ-037). Navigation lists are never stacked inside the center column above the selected content (§4.3.4 of `REQUIREMENTS.md`).
 
-- **Header:** story/series title, selected book, saved state, version selector, and AI usage indicator.
-- **Left rail:** eight stages, status for each, and book/series navigation.
-- **Main canvas:** stage artifact editor, outline or manuscript.
-- **Context/agent panel (stage-driven):** the agent action(s) mapped to the selected stage, the run inputs to be used, current run status, and the resulting candidate/findings. The panel is driven by the stage→agent mapping served from `GET /api/novels/{id}/stages` (see §3.10), never by a hardcoded stage→agent table.
-- **History panel/drawer:** versions, approvals, changes, and dependency warnings.
+- **Header (top bar):** story title, saved state, and AI usage indicator; the back-to-library link.
+- **Left navigation panel (persistent):** the single navigation concern, composed of five blocks:
+  1. **Stages** — the 8 workflow stages (§4.5) in pipeline order; each row shows the stage label, a text status badge (Locked / In progress / Needs review / Approved — never color alone), and the mapped agent label served on the stage (`agent_id`).
+  2. **Chapters** — the ordered chapter slots/rows (§4.7.4), each with a derived per-chapter status (planned / empty / drafted / needs review / approved).
+  3. **Characters** — one row per character record (name, role).
+  4. **Creatures** — one row per creature record (name, species).
+  5. **World & Cast (Canon)** — non-character/creature canon records grouped by type (place, faction, magic rule, timeline, terminology, relationship, knowledge).
+- **Center work panel:** shows *exactly* the selected section's work — a stage workbench (inputs + generation + accepted artifact), or a chapter/character/creature/canon record's content for reading/editing. No other section's list renders beneath it.
 
-The left rail remains available when editing. Selecting a `locked` stage explains what remains — naming the predecessor stage that must be approved — and offers no run or approve control for it (REQ-034). Earlier stages are always navigable; the `final_checks` stage is an author-only gate with no agent action (REQ-020, REQ-029).
+Selection is a single `?section=` URL query (`stage:{type}` | `chapter:{id}` | `character:{id}` | `creature:{id}` | `canon:{id}`), owned by the client `NovelStudioShell` (ADR-017). Selecting an item updates the URL and swaps the center view without a page reload; the selected item stays selected after reload (REQ-042). The initial selection defaults to the first `in_progress`/`needs_review` stage. Selecting an item never starts an agent run (REQ-031).
+
+The left panel remains available while editing. Selecting a `locked` stage explains what remains — naming the predecessor stage that must be approved — and offers no run or approve control for it (REQ-034). Earlier stages are always navigable; `final_checks` is an author-only gate with no agent action (REQ-020, REQ-029). An `in_progress` stage whose expected artifact is missing (REQ-038) shows that explanation and keeps Propose/Start available (§3.14).
 
 ## 3. Primary screens and interactions
 
@@ -181,6 +190,85 @@ The artifact `kind` per stage is the single fact table (mirror of Architecture �
 
 **Rejected UI alternatives:** keeping Accept local to component state (loses durability — the reported defect), persisting only on Approve (removes the author's edit window between accept and approve, REQ-008), and a separate "Save" that the author must find (extra friction; Accept should be the save).
 
+### 3.12 Story Studio shell layout — left panel + center panel (REQ-037)
+
+**Layout grid.** On desktop (≥ `lg`, 1024px) the shell is a two-column grid: left panel `minmax(220px, 300px)` sticky under the header, center panel `1fr` with a max reading width for the manuscript editor. On tablet/mobile the left panel collapses to a `<details>`/drawer with a "Sections" toggle that must remain reachable at the first tab stop; the center panel takes full width. The header is `position: sticky; top: 0` so saved-state and usage stay visible while editing.
+
+**Left panel anatomy.** A `<nav aria-label="Story sections">` containing five `<section>` blocks, each a titled list. Stage rows use the existing step-marker + text badge treatment (§3.10) and add `aria-current="step"` for the selected one. Chapter/character/creature/canon rows are links (`<a href="?section=…">`) with the item name + secondary line (status / role / species / type); the selected row is marked with `aria-current="page"`. Lists are scrollable independently when long (`overflow-y: auto`).
+
+**Center panel anatomy.** A single `<main>` region that renders the selected view and is announced on change (`aria-live="polite"` heading update). There is no below-content section list. Available views:
+
+- `StageAgentPanel` (existing §3.10), for a stage section;
+- `ChapterEditor` (§3.15) for a chapter section;
+- `CharacterRecordView`, `CreatureRecordView`, `CanonRecordView` (§3.16) for content records.
+
+**States.** Left panel: `loading` (skeleton rows), `empty` (per-section empty-state copy §3.16), `error` (role="alert" with the safe message), `selected` (highlighted row). Center: each view's own `default/loading/empty/error` plus the shared approve-gate and run-status states.
+
+**Accessibility.** The two regions have complementary landmarks (`<nav>`/`<main>`); keyboard navigation is Arrow-up/down within a list (roving tabindex on rows) plus Tab between blocks; selection changes move focus to the center panel's heading; `prefers-reduced-motion` skips the panel slide/drawer animation (NFR-009).
+
+### 3.13 Propose-first — one-click Propose (REQ-039)
+
+**Control.** Every unlocked agent stage (§4.1) shows **Propose** beside **Start/Ask** in the `StageAgentPanel` agent controls. Propose is one primary-style control; Start/Ask is the secondary typed-instruction path (both submit exactly one run). `final_checks` shows neither (author-only gate).
+
+**Interaction.** Pressing Propose:
+1. Fetches `GET /api/novels/{id}/propose-instruction?stage_type=…&mode=…&chapter_id=…` (a pure read; no run is created), shows a brief `loading` on the instruction field ("Preparing proposal instruction…").
+2. Fills the instruction textarea with the returned (author-visible) auto-instruction, which names the novel fields (title/genre/tone/themes/synopsis) and the approved upstream artifacts (+ the selected chapter slot at draft/review).
+3. The author may edit it. The **run is submitted only when they press the run button** — never on render, on navigation, or on approval (REQ-031/039).
+
+The instruction is treated as author-owned text: it renders in a `<textarea>` with spellcheck, is escape-rendered, and its content is data (never tool/HTML execution). The full approved artifact bodies are attached as run *inputs* (server context federation, §4.3), so the visible instruction stays a short imperative request; this satisfies NFR-006 (story content cannot become a hidden instruction or tool grant).
+
+**Pre-filled instruction editor states.** `default` (empty, Start/Ask semantics), `prefilling` (spinner + hint), `prefilled` (auto text present, editable, "Auto-generated from your novel and approved work — edit if you like"), `prefill-error` (`role="alert"`, fall back to the empty Start/Ask field — the author can still type and run), `submitting` (disabled + "Asking {agent}…"), and the run-status strip per §3.10. The submitted text is preserved in the run record so the REQ-039 "edited text is what was submitted" assertion holds.
+
+**No-auto-run.** The panel never calls `POST /agent-runs` on mount, on `?section=` change, or after approval; the propose helper is a GET. The UI test asserts zero runs across load/navigation/approval and exactly one on an explicit press.
+
+### 3.14 Approve-gate UI (REQ-038/032/034)
+
+The Approve control (rail + panel) is now driven by served readiness fields, not just stage status.
+
+- **Approve availability.** Approve renders only for `in_progress`/`needs_review`. It is **enabled** only when the stage carries `approve_ready: true` (served by `GET /stages`, ADR-016). When `approve_ready` is false, the button is rendered `disabled` with `aria-disabled` and `aria-describedby` pointing at the blocker.
+- **Missing-artifact message.** When `approve_blocker` is present, the panel shows a notice naming the missing artifact and how to produce it (e.g. *"No accepted brief yet. Ask the Brief Coach (Propose or Start), accept a brief, then Approve."*) in a `role="status"`/`aria-live="polite"` region directly above the controls. Propose/Start stay enabled so the author always has a path to produce the artifact (REQ-039/032).
+- **Pre-approve visibility.** The panel **already** rehydrates the accepted artifact via `getAcceptedArtifact` (UI-ADR-5). Because Approve is enabled only when the expected artifact exists, the author necessarily has the artifact (accepted brief/canon/plan/review/checklist/final_review) visible in the panel before Approve enables (REQ-038/042). A collapsed "Review before approving" region previews the artifact immediately above Approve when its body is long.
+- **Server-side enforcement.** The block is not cosmetic: a crafted `POST …/approve` on a stage missing its artifact returns `409` with the named message (Architecture §4.7.3). The UI surfaces the 409 as `role="alert"` if it occurs (e.g. the decision was made in another tab and the artifact is now missing).
+- **Locked stage.** Unchanged: a `locked` stage shows the named-prerequisite explanation and no run/approve control (REQ-034).
+
+Approve states: `default` (enabled when ready), `disabled` (not ready, with message), `approving` ("Approving…"), `approved` (switches selection to the successor and announces it), `error` (409/5xx, `role="alert"`, no state change).
+
+### 3.15 Per-chapter drafting and review view (REQ-040/041)
+
+At the `draft`, `structural_review`, and `editorial_passes` stages, the center panel is chapter-scoped.
+
+- **Chapter target selector.** The stage workbench shows a "Working on chapter" selector listing the ordered chapters (from the Chapters section data) when the plan has slots; the author picks one (defaults to the left-nav-selected chapter, else the first undrafted slot). Propose/Start for that stage submits `chapter_id` (REQ-039/041).
+- **Draft view.** When a chapter is selected, the `StageAgentPanel` (draft stage) renders the Drafting Partner controls plus the chapter's own manuscript surface. Propose auto-instructions name the selected slot's title/POV/tense/word target/goal/obstacle/outcome (§3.13). Candidates remain candidate-only (REQ-033). **Insert persists to that chapter** via `PATCH /api/novels/{id}/chapters/{chapter_id}` — the manuscript surface shows the server-acknowledged saved state (`saved`/`saving`/`error`) instead of the current "on this page only" note (corrects REQ-012/041). Only the selected chapter changes; other slots stay untouched.
+- **Review view.** `story_editor` at `structural_review`/`editorial_passes` runs scoped to the selected chapter: the panel shows the chapter's content as context, runs produce findings tagged to that chapter (Architecture §4.7.4), and findings render as issue cards referencing that chapter only (REQ-041/015). No manuscript text changes from a review run (REQ-033).
+- **Per-chapter states.** Chapter rows in the left-nav show their derived status; the editor surface shows `empty` ("This chapter is empty — use Draft or type below"), `drafted`, `needs_review` (dep. warning), `approved`.
+
+### 3.16 Content sections — Characters / Creatures / World & Cast (REQ-042/043)
+
+The three content blocks in the left panel list generated records; each record opens in the center panel for reading/editing (REQ-042).
+
+- **Characters / Creatures.** Rows show name + role / species. The center view renders the record's fields (role, backstory, personality, abilities, arc_summary for characters; species, ecology, magical_traits, lore_description for creatures) with an editable form and a status chip (`provisional`/`approved`/`discarded`/`superseded` + provenance). Edits persist via the `PATCH` character/creature endpoints (Architecture §4.7.5).
+- **World & Cast (Canon).** Rows are grouped by `record_type` (place/faction/magic_rule/timeline/terminology/relationship/knowledge). The center view renders name + type + content + status + relationships, editable via `PATCH /canon-records/{id}`.
+- **Empty states (REQ-043).** Each empty section shows a short, center-panel-independent empty state naming the section and the action that creates items, e.g. "No characters yet — run World and Cast, or add one manually." with an inline **Add** button (no center-panel displacement).
+- **Manual create/edit.** Each section offers an **Add** affordance (e.g. "Add character", "Add creature", "Add canon record", "Add chapter slot") opening a form in the center panel (or inline for small records). Manual records save with `provenance="writer"`; agent-materialized records with `provenance="agent"`. After save the record appears in its list and persists after reload (REQ-043).
+- **Versioning/provenance.** Records carry origin + status; edits create a new snapshot per the versioning contract (§5, REQ-009). Story/record content is untrusted data at render (escaped, no HTML execution).
+
+### 3.17 shadcn/ui component mapping (REQ-037/043, ADR-018)
+
+The shell and controls in §2.2 and §3.10–§3.16 are built on **shadcn/ui** — Radix UI primitives styled with Tailwind, shipped as **copy-in** components (vendored under `frontend/components/ui/`, so their source is owned and versioned). This is the implementation contract for the frontend developer; the authoritative rationale and dependency model live in Architecture §4.7.7 and ADR-018.
+
+| shadcn/ui component / block | Design element | Notes |
+|---|---|---|
+| `Sidebar` block (`SidebarProvider` · `Sidebar` · `SidebarContent` · `SidebarHeader` · `SidebarGroup` · `SidebarMenu` · `SidebarMenuButton` · `SidebarInset`) | **Left navigation panel** (§2.2) — the five nav sections as `SidebarMenu` groups; `SidebarMenuButton` is the `?section=` link | Selected item carries `aria-current`; collapses to a drawer below `lg` (§3.12) |
+| `SidebarMain` / `SidebarInset` | **Center work panel** — the single `<main>` that renders the selected view | Only content region; no stacked lists (REQ-037) |
+| `Tabs` | **Stage workbench** — Propose/Start generation tab vs accepted-artifact tab (pre-approve visibility, §3.14) | Radix ARIA tab semantics + arrow-key nav |
+| `Badge` | **Status** — stage + record status chips (§2.2, §3.10) | Always a text label; never color alone (NFR-009) |
+| `Command` | **Palette menus** — jump-to-section and "Add …" command menus (REQ-043) | Radix CMdk; keyboard-first, accessible |
+| `Dialog` / `AlertDialog` | **Confirmations** — delete record/chapter, discard candidate, approve (§3.10, §3.16) | `AlertDialog` for irreversible actions; focus returns to trigger |
+| `Form` + `Input` / `Select` / `Textarea` | **Manual create/edit CRUD** (§3.16, REQ-043) and the instruction / selected-text fields (§3.10, §3.13) | react-hook-form + zod via shadcn `Form`; inline errors via `FormMessage` |
+| `Skeleton` | **Loading** — left-nav rows, panel rehydration (UI-ADR-5), run status (§3.10) | No animation under `prefers-reduced-motion` |
+
+**States and accessibility.** Component states follow §3.10/§3.12 unchanged (`default`, `hover`, `focus-visible`, `active`, `disabled`, `loading`, `empty`, `error`, `partial`). shadcn/Radix supply the ARIA roles, keyboard handling, and focus management required for WCAG 2.2 AA (NFR-009); the shell keeps the `<nav>`/`<main>` complementary landmarks and `aria-live` status/error announcements. Content stays untrusted data at render (escaped, no HTML execution) regardless of which component renders it.
+
 ## 4. Workflow and agent design
 
 ### 4.1 Stage transition model
@@ -255,11 +343,11 @@ The author-confirmed mapping (§4.1 in `REQUIREMENTS.md`) is realized as a singl
 Stage state machine (author-confirmed, §4.2 of `REQUIREMENTS.md`):
 
 - **Create** — all 8 stages in pipeline order; stage 1 `in_progress`, stages 2–8 `locked`; no LLM call (REQ-030).
-- **Manual start** — a run begins only via the author's explicit Start/Ask in the owning stage; never on page load, creation, or approval (REQ-031).
+- **Manual start / Propose (v0.4)** — a run begins only via the author's explicit *Start/Ask* (typed instruction) or *Propose* (auto-generated, author-editable instruction, §3.13) in the owning stage; never on page load, creation, navigation, or approval (REQ-031/039).
 - **Candidate only** — a completed run produces a candidate/findings; nothing changes until the author accepts/inserts; accepting does not approve (REQ-033).
-- **Approve advances one step** — valid from `in_progress`/`needs_review`; marks `approved` and promotes the next `locked` stage to `in_progress`; `final_checks` completes the pipeline. Approving a `locked` stage is refused (REQ-032).
+- **Approve advances one step (v0.4: expected-artifact gate)** — valid from `in_progress`/`needs_review` **and only when the stage's expected artifact (§4.3.1) exists** (server-side `stage_ready`, §3.14); marks `approved` and promotes the next `locked` stage to `in_progress`; `final_checks` completes the pipeline. Approving a `locked` stage, or a stage whose expected artifact is missing, is refused with a named message (REQ-032/038).
 - **Backward navigation** — always open; editing an approved stage versions it and marks dependents `needs_review` (REQ-027).
-- **Locked explains itself** — a `locked` stage names its prerequisite and offers no run/approve (REQ-034).
+- **Locked explains itself** — a `locked` stage names its prerequisite and offers no run/approve (REQ-034); an `in_progress` stage missing its artifact shows the missing-artifact explanation with Approve disabled and Propose/Start available (REQ-038/034).
 
 Invariants (checked after every transition, REQ-036): exactly one `in_progress` until completion; `locked` only when the predecessor is unapproved; every agent reachable; no run exists that was not explicitly started by the author.
 
@@ -436,6 +524,12 @@ Plan prices, credit amounts, rollover, trial, tax, currency, cancellation, and g
 | UI-ADR-3 | "Accept/Insert candidate" and "Approve stage" are separate, visually distinct controls. | Prevents accidental stage approval and preserves candidate-only semantics (REQ-008, REQ-033). |
 | UI-ADR-4 | "Accept" persists to the artifacts API (`createArtifact` + `createArtifactVersion` of the stage's `kind`), never to local component state. | Makes the flow durable and retrievable, fixing the disconnected accept→persist defect (REQ-029/033/036, Architecture ADR-012). Rejected: local-state Accept (lossy), persist-on-approve only (removes the edit window). |
 | UI-ADR-5 | The panel rehydrates the current accepted artifact for the stage on load via the versions list (which now carries `content`), so a reload shows the author's accepted work instead of an empty panel; the next stage reads it via `get_approved_artifact`. | One source of truth for accepted content; no bespoke client cache; matches Architecture §4.5 retrieval. |
+| UI-ADR-6 | The shell is a persistent left-navigation panel + center work panel; the center shows only the selected section and never stacks navigation lists above content (REQ-037). | Removes the interleaved center columns; navigation is a single concern; selection survives reload via the `?section=` URL (ADR-017). Rejected: keeping stage rail + chapters + characters + creatures stacked in one center column (the reported usability defect). |
+| UI-ADR-7 | Propose and Start/Ask are separate controls; Propose pre-fills a server-built, author-editable instruction (Architecture ADR-013) and only an explicit press submits a run. | One-click generation without typing; author retains final control over the instruction; no auto-run (REQ-039/031). Rejected: Propose auto-submitting on pre-fill (violates no-auto-run), or hiding the instruction (removes editability). |
+| UI-ADR-8 | Approve is enabled only when the stage's served `approve_ready` is true; when not ready, the button is disabled with a named missing-artifact message and the accepted artifact is shown for pre-approve review; the block is server-enforced (REQ-038). | Named guidance + guaranteed visibility before approve; the disabled button is presentation, the 409 is the actual gate. Rejected: a disabled button without the server predicate (bypassable), or no artifact preview before Approve. |
+| UI-ADR-9 | Draft/review stages are chapter-scoped: a chapter selector targets one chapter; Insert persists per chapter via `PATCH /chapters/{id}`; review findings are tagged to that chapter (REQ-040/041). | The chapter slot is the unit of generation/edit; fixes the local-only DraftingPanel insert so prose persists per chapter (REQ-012). Rejected: generating into an undifferentiated manuscript buffer (breaks per-chapter targeting/persistence). |
+| UI-ADR-10 | Characters/Creatures/Canon live in their own left-nav sections with empty states and manual create/edit; accepted canon materializes into typed records (Architecture ADR-015). | Generated content is visible, navigable, editable, and survives reload (REQ-042/043/010). Rejected: canon as an invisible blob (a defect), or a full Story Bible UI now (out of first-release scope). |
+| UI-ADR-11 | Adopt **shadcn/ui** (copy-in components over Radix primitives + Tailwind) for the two-panel shell and controls (§3.17); components are vendored under `frontend/components/ui/`; add only the MIT-licensed runtime deps `radix-ui/*`, `class-variance-authority`, `clsx`, `tailwind-merge`, `lucide-react`. | Ownability + native Next.js/Tailwind fit + Radix accessibility (WCAG 2.2 AA, NFR-009) + the `Sidebar` block matching the two-panel IA — no layout primitives reinvented (Architecture ADR-018). No paid license or provider data-path change. Rejected: MUI/Ant Design (CSS-in-JS + Tailwind clash, heavy opinionated bundles), Chakra (theming mismatch), Radix-only (no Sidebar/layout blocks). |
 
 ## 11. Delivery sequencing
 
@@ -459,6 +553,7 @@ Plan prices, credit amounts, rollover, trial, tax, currency, cancellation, and g
 | REQ-021–REQ-022, NFR-007 | §§6, 9 |
 | REQ-023–REQ-024, NFR-003–NFR-004 | §§6, 8 |
 | REQ-029–REQ-036 (Story Studio stage→agent wiring) | §§2.2, 3.10, 3.11, 4.5 |
+| REQ-037–REQ-043 (UX redesign: left-nav/center IA, approve gating, Propose, chapter slots, content visibility); amended REQ-030–032, 034, 036 | §§2.2, 3.12–3.17, 4.5; Architecture §4.7, ADR-013–018 |
 | NFR-009–NFR-010, NFR-012–NFR-013 | Requirements §6; targets require approval |
 
 Implementation tasks, source files, test case IDs, and QA evidence are intentionally not assigned yet; those belong to the approved architecture and delivery plan.
@@ -477,6 +572,11 @@ Implementation tasks, source files, test case IDs, and QA evidence are intention
 - [ ] Reload rehydrates accepted content (UI-ADR-5): after Accept, a reload renders the accepted brief/canon/plan; the panel surfaces `checklist` and `review` versions too.
 - [ ] Retrieve feeds forward (REQ-013/029): after Accept+Approve, the next stage's agent input contains the approved artifact (`brief`→`world_and_cast_builder`, `brief`+`canon`→`story_architect`, `brief`+`plan`+`canon`→`drafting_partner`), owner-scoped.
 - [ ] Strict-mode/schema lint (ADR-011): no "must have a 'type' key" or "additionalProperties is required to be supplied and to be false" 400s on any of the six agents (Architecture §9).
+- [ ] Left-nav/center IA (REQ-037): the shell shows 8 stages + Chapters/Characters/Creatures/Canon in the left panel; the center shows only the selected view; selecting a character/creature/chapter swaps the center without reload and never starts a run.
+- [ ] Propose (REQ-039): pressing Propose pre-fills a server-built, editable instruction naming novel fields + approved artifacts (+ selected chapter) and creates exactly one run on submit; load/navigation/approval create zero runs; the edited instruction is what is submitted.
+- [ ] Approve gate (REQ-038/032): Approve is disabled with a named missing-artifact message until `approve_ready`; the accepted artifact is visible before Approve enables; a crafted approve request returns 409; `editorial_passes` is not satisfied by `structural_review` findings.
+- [ ] Chapter slots + per-chapter (REQ-040/041): accepted plan materializes ordered slots in the Chapters list; drafting chapter 2 inserts only into chapter 2 and the edit persists after reload; `story_editor` on chapter 1 is chapter-1-scoped and mutates no manuscript.
+- [ ] Visibility + empty states (REQ-042/043): accepted canon/characters/creatures appear in their left-nav sections and open in the center after reload; empty sections show empty-state copy without displacing the center; manual create of a chapter slot/character/creature/canon record persists after reload.
 
 ## 13. References
 

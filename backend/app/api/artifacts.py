@@ -6,6 +6,11 @@ from sqlalchemy.orm import Session
 from app.core.auth import get_current_user_id
 from app.core.authz import require_owned
 from app.db.models import Artifact, Novel, engine
+from app.services.materialize import (
+    materialize_canon_records,
+    materialize_plan_slots,
+    parse_document,
+)
 from app.services.versioning import list_versions, restore_version, snapshot
 
 router = APIRouter(prefix="/api", tags=["artifacts"])
@@ -21,6 +26,33 @@ class VersionCreate(BaseModel):
     approval_status: str = "provisional"
     # ADR-012 provenance (e.g. {"run_id": ...}) recorded with the snapshot.
     source_context: dict | None = None
+    # ADR-016 (ARCH §4.7.3): the owning stage of the Accept. Merged into
+    # ``source_context`` as ``stage_type`` so the two ``story_editor`` stages
+    # gate and record independently. Additive: a dict in source_context wins.
+    stage_type: str | None = None
+
+
+def _materialize_accepted(session: Session, artifact: Artifact, version_id: int, content: str) -> dict:
+    """Typed-row materialization riding on an Accept write (ADR-014/015).
+
+    ``plan`` Accepts materialize the chapter grid into ordered ``Chapter``
+    slot rows (existing content preserved); ``canon`` Accepts materialize
+    typed records into ``Character``/``Creature``/``CanonRecord``. Non-JSON
+    or grid-less documents materialize nothing and never fail the version
+    write. Returns the additive ``materialized`` response fragment.
+    """
+    doc = parse_document(content)
+    if doc is None:
+        return {}
+    if artifact.kind == "plan":
+        slots = materialize_plan_slots(session, artifact.novel_id, doc)
+        return {"materialized": {"chapter_slots": slots}} if slots else {}
+    if artifact.kind == "canon":
+        counts = materialize_canon_records(
+            session, artifact.novel_id, artifact.owner_id, doc, artifact_version_id=version_id
+        )
+        return {"materialized": counts} if any(counts.values()) else {}
+    return {}
 
 
 @router.post("/novels/{novel_id}/artifacts", status_code=201)
@@ -46,15 +78,22 @@ def list_artifacts(novel_id: int, owner_id: str = Depends(get_current_user_id)):
 def create_version(artifact_id: int, payload: VersionCreate, owner_id: str = Depends(get_current_user_id)):
     with Session(engine) as session:
         artifact = require_owned(session, Artifact, artifact_id, owner_id)
+        source_context = dict(payload.source_context) if isinstance(payload.source_context, dict) else payload.source_context
+        if payload.stage_type:
+            if not isinstance(source_context, dict):
+                source_context = source_context or {}
+            source_context.setdefault("stage_type", payload.stage_type)
         version = snapshot(
             session,
             artifact.id,
             payload.content,
             payload.origin,
             payload.approval_status,
-            payload.source_context,
+            source_context,
         )
-        return {"id": version.id, "version_number": version.version_number}
+        body = {"id": version.id, "version_number": version.version_number}
+        body.update(_materialize_accepted(session, artifact, version.id, payload.content))
+        return body
 
 
 @router.get("/artifacts/{artifact_id}/versions")

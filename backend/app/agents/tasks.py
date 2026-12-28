@@ -30,6 +30,31 @@ def _approved_context(novel_id: int | None, fields: dict[str, str]) -> dict[str,
     return resolved
 
 
+def _chapter_content(novel_id: int | None, chapter_id: int | None) -> str | None:
+    """Existing manuscript of one chapter slot (§4.7.4 per-chapter scoping).
+
+    Novel-scoped lookup (a foreign ``chapter_id`` can never leak another
+    novel's text); missing chapters or DB hiccups degrade to ``None`` so a
+    run is never lost to optional context.
+    """
+    if not novel_id or not chapter_id:
+        return None
+    from sqlalchemy import select
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.orm import Session
+
+    from app.db.models import Chapter, engine
+
+    try:
+        with Session(engine) as session:
+            row = session.scalar(
+                select(Chapter).where(Chapter.id == chapter_id, Chapter.novel_id == novel_id)
+            )
+            return row.content if row is not None and row.content else None
+    except SQLAlchemyError:
+        return None
+
+
 def brief_coach(instruction: str, *, prose_config: dict[str, Any] | None = None, invoke: Callable[[dict], dict] | None = None) -> dict:
     return run_agent("brief_coach", {"instruction": instruction}, invoke=invoke, prose_config=prose_config)
 
@@ -50,21 +75,31 @@ def story_architect(instruction: str, *, novel_id: int | None = None, prose_conf
     return run_agent("story_architect", inputs, invoke=invoke, prose_config=prose_config)
 
 
-def drafting_partner(instruction: str, *, selected_text: str | None = None, novel_id: int | None = None, prose_config: dict[str, Any] | None = None, mode: str | None = None, invoke: Callable[[dict], dict] | None = None) -> dict:
+def drafting_partner(instruction: str, *, selected_text: str | None = None, novel_id: int | None = None, prose_config: dict[str, Any] | None = None, mode: str | None = None, chapter_id: int | None = None, invoke: Callable[[dict], dict] | None = None) -> dict:
     inputs: dict[str, Any] = {"instruction": instruction}
     if selected_text:
         inputs["selected_text"] = selected_text
     if novel_id is not None:
         inputs["retrieved_canon"] = _retrieve_canon(novel_id, {"world": "setting geography", "magic": "magic rules", "creature": "creature abilities threat", "character": "character voice backstory", "timeline": "chronology"})
         inputs.update(_approved_context(novel_id, {"approved_brief": "brief", "approved_canon": "canon", "approved_plan": "plan"}))
+        chapter_content = _chapter_content(novel_id, chapter_id)
+        if chapter_content is not None:
+            inputs["manuscript_context"] = chapter_content
+        if chapter_id is not None:
+            inputs["chapter_id"] = chapter_id
     return run_agent("drafting_partner", inputs, mode=mode, prose_config=prose_config, invoke=invoke)
 
 
-def story_editor(instruction: str, *, novel_id: int | None = None, prose_config: dict[str, Any] | None = None, mode: str | None = None, invoke: Callable[[dict], dict] | None = None) -> dict:
+def story_editor(instruction: str, *, novel_id: int | None = None, prose_config: dict[str, Any] | None = None, mode: str | None = None, chapter_id: int | None = None, invoke: Callable[[dict], dict] | None = None) -> dict:
     inputs: dict[str, Any] = {"instruction": instruction}
     if novel_id is not None:
         inputs["retrieved_canon"] = _retrieve_canon(novel_id, {"world": "locations", "magic": "magic rules", "character": "characters", "timeline": "chronology"})
         inputs.update(_approved_context(novel_id, {"approved_brief": "brief", "approved_canon": "canon", "approved_plan": "plan"}))
+        chapter_content = _chapter_content(novel_id, chapter_id)
+        if chapter_content is not None:
+            inputs["manuscript_context"] = chapter_content
+        if chapter_id is not None:
+            inputs["chapter_id"] = chapter_id
     return run_agent("story_editor", inputs, mode=mode, prose_config=prose_config, invoke=invoke)
 
 

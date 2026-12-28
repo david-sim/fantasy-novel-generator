@@ -49,6 +49,23 @@ def _run_column_migrations() -> None:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE chapter ADD COLUMN summary TEXT"))
 
+    # v0.4 chapter slot columns (ADR-014, docs/ARCHITECTURE.md §4.7.4). The
+    # 'canon_record' table itself is created by ``Base.metadata.create_all``;
+    # only pre-existing 'chapter' tables need these additive ALTERs.
+    slot_columns = {
+        "pov": "VARCHAR(100)",
+        "tense": "VARCHAR(100)",
+        "word_count_target": "INTEGER",
+        "goal": "TEXT",
+        "obstacle": "TEXT",
+        "outcome": "TEXT",
+    }
+    for column, ddl_type in slot_columns.items():
+        if column not in existing_columns:
+            logger.info("Migrating 'chapter' table: adding %r slot column.", column)
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE chapter ADD COLUMN {column} {ddl_type}"))
+
     if "novel" in inspector.get_table_names():
         novel_columns = {col["name"] for col in inspector.get_columns("novel")}
         if "owner_id" not in novel_columns:

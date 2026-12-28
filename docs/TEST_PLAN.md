@@ -288,3 +288,75 @@ Legend: ✅ passing automated evidence · 🟡 verified to the stated level (ins
 | `docs/TEST_PLAN.md` updated with evidence + findings | ✅ this section |
 
 **T-049 overall: PASS** — recommended action for the orchestrator: attach the recorded evidence (kind `test`, exit 0) to T-049; schedule follow-ups for G-049-1/2 (worker failure-path + `novel_id`-forwarding tests, cheap test-only work) and keep the live-provider/E2E tier (G-049-4) as the standing environment gap. No production change is required to resolve this task.
+
+---
+
+# 9. UX-redesign verification — T-056 (REQ-037…REQ-043; ARCH §9(iii); T-053/T-054/T-055 integration)
+
+**Date:** 2026-12-28 · **Author:** QA agent (independent verification, read-only) · **Repo state:** MAIN working tree `fantansy-novel-generator` @ `main` + uncommitted integrated changes of T-053 (backend: `api/propose.py`, `services/{propose,stages_readiness,materialize,chapters}.py`, models/tasks/worker deltas) / T-054 (frontend: `NovelStudioShell.tsx`, `ChapterEditor.tsx`, `ContentRecords.tsx`, `lib/sections.ts`, shadcn `components/`) / T-055 (integration).
+**Overall verdict:** **PASS** — every mandatory deterministic check ran and passed; each of REQ-037…REQ-043 has passing automated evidence at the API/service/static level. Standing environment gaps (no browser/E2E tier, no live provider) are recorded as unexecuted, never as passes (§9.5). **No defects found.**
+
+## 9.1 Commands executed (exact) — deterministic checks
+
+Environment as §1 (Windows 11 win32; Python 3.12.1, pytest 9.1.1; Node v22 via package scripts; Next.js 14.2.35; in-memory SQLite via fixtures; **no live LLM/provider calls**; placeholder build env as documented).
+
+| # | Command (cwd) | Exit | Result |
+|---|---|---|---|
+| 1 | `python -m pytest tests -q` (backend/) | 0 | **192 passed, 0 failed, 0 skipped** (2.78 s) — meets the 192+ bar (144 → **192**, +48: `test_stage_ready.py` 18, `test_propose_api.py` 11, `test_chapters_canon.py` 19, expanded stages/artifacts/agent-run tests); same 3 pre-existing deprecation warnings (httpx TestClient, 2× FastAPI `on_event` @ `app/main.py:58`) |
+| 2 | `python -m pytest tests/test_stage_ready.py -v` (backend/) | 0 | **18/18 passed** (REQ-038 core, §9.2) |
+| 3 | `python -m pytest tests/test_stages_api.py tests/test_propose_api.py -v` (backend/) | 0 | **19/19 passed** (8 + 11; REQ-030/031/032/039) |
+| 4 | `python -m pytest tests/test_chapters_canon.py tests/test_agent_runs_api.py tests/test_artifacts_api.py -v` (backend/) | 0 | **47/47 passed** (19 + 2 + 26; REQ-040/041/042/043 + accept→approve loop intact) |
+| 5 | `npx tsc --noEmit` (frontend/) | 0 | Clean — no diagnostics |
+| 6 | `npm run lint` (frontend/) | 0 | ✔ No ESLint warnings or errors |
+| 7 | `npm test` → `node --test` (frontend/) | 0 | **75 pass, 0 fail, 0 skipped** (185 ms) — 47 baseline (T-049) + **14** new `tests/novel-studio-shell.test.cjs` (T#23–36) + **14** new `tests/propose-approve-chapters.test.cjs` (T#37–50) |
+| 8 | `$env:NEXT_PUBLIC_SUPABASE_URL='https://placeholder.supabase.co'; $env:NEXT_PUBLIC_SUPABASE_ANON_KEY='placeholder-anon-key'; $env:NEXT_PUBLIC_API_URL='http://127.0.0.1:8000'; npm run build` (frontend/) | 0 | ✓ Compiled successfully; 7/7 pages generated; `/novels/[id]` **131 kB / 301 kB** first-load (was 182 kB — see observation G-056-4) |
+
+**Scope check:** `git status --porcelain` lists exactly the redesign footprint — modified backend `app/{agents/tasks,api/agent_runs,api/artifacts,api/novels,api/stages,db/*,main,services/artifacts,services/data_export,worker}.py`, `backend/tests/test_{artifacts,stages}_api.py`, frontend `app/novels/[id]/*`, `lib/api.ts`, `package.json` (+shadcn deps), tailwind config, `docs/*`; new backend `api/propose.py`, `services/{propose,stages_readiness,materialize,chapters}.py`, `tests/test_{stage_ready,propose_api,chapters_canon}.py`, frontend `NovelStudioShell.tsx`, `ChapterEditor.tsx`, `ContentRecords.tsx`, `lib/sections.ts`, `components/`, `hooks/`, 2 new test files; `StageRail.tsx` deleted (replaced by left-nav shell, as designed). No unexpected out-of-task changes. QA modified no production code, tests or config; only this file was written.
+
+## 9.2 Requirement-by-requirement results vs acceptance criteria
+
+Legend: ✅ passing automated evidence · 🟡 automated evidence + recorded static/inspection component · ⬜ unexecuted (never counted as a pass).
+
+| REQ | Evidence | Verdict & notes |
+|---|---|---|
+| **REQ-037** Left-nav + center IA | #7 T#26–32 (`novel-studio-shell.test.cjs`): shadcn `Sidebar` client shell; **five section groups** rendered; selection in `?section=` via router/`useSearchParams` inside Suspense; **center renders exactly the selected view — no stacked lists**; a11y landmarks/`aria-current`; shell **never imports the agent-runs POST**; server page keeps session redirect. T#23–25: all five section kinds (`stage/chapter/character/creature/canon`) parse/build round-trip, malformed `?section=` falls back safely, deterministic default section. Static grep `NovelStudioShell.tsx`: `Chapters` (L502), `Characters` (L553), `Creatures` (L610), `World &amp; Cast` (L667) sidebar groups + `stage:`/`chapter:` section links (L469/L528); SPA selection via `router.replace` (no reload). | ✅ (browser desktop-width walkthrough unexecuted — G-056-1) |
+| **REQ-038** Server-side approve gating | #2 `test_stage_ready.py` 18/18: `stage_ready` false for **all 8 stages** with copy + expected kind; true per stage after the §4.3.1 artifact (parametrized ×8); `world_and_cast` counts **all typed stores**; `draft` requires **real content** (whitespace-only rejected — A1 ≥1-drafted-chapter semantics); review pair **scoped both directions** (`editorial_passes` not satisfied by `structural_review` findings and vice-versa) + untagged legacy reviews ignored; gate is **pure read**; crafted direct `POST …/approve` → **409** with `detail == named MISSING_MESSAGES copy`, `code == "expected_artifact_missing"`, `artifact_kind`; locked-stage 409 guard precedes the gate; `GET /stages` reports `approve_ready`/`approve_blocker`/`artifact_kind` in both blocked and ready states (L255–268). #4 `test_approve_endpoint_without_accept_is_gated`, `test_approve_endpoint_review_pair_records_own_versions`. #7 T#42–45/36: frontend enables only from served `approve_ready`, surfaces the **409 detail verbatim**, button `disabled`+`aria-disabled`+described-by blocker, artifact visible before Approve enables. | ✅ (visual copy walkthrough — G-056-1) |
+| **REQ-039** One-click Propose | #3 `test_propose_api.py` 11/11: instruction **names novel fields** (title/genre/tone/themes/synopsis, absent fields omitted, long synopsis truncated); manifest **names approved artifacts with counts + titles**; **selected chapter slot named** for draft/review only (`test_chapter_only_for_draft_review_stages`); **pure read** — queue `get_queue` monkeypatch **tripwire** + `AgentRun`/`ArtifactVersion`/`WorkflowStage` counts unchanged + zero run rows, foreign `chapter_id` → 404 before any state work; `final_checks` → 400 "no agent" (**no Propose at the author-only gate**); unknown stage 404 / bad mode 400; owner-scoped. Code inspection `services/propose.py`: deterministic builder, **zero provider/tasks/queue imports** — the prefill itself needs no LLM. #7 T#37–41: helper is GET-only with stage/mode/chapter params; `handlePropose` only prefills; run POST at **exactly one explicit click site** (`StageAgentPanel.tsx:1388` in `handleAsk`); prefill author-editable, **edited text is what is submitted**. | ✅ (live submitted-run behaviour — carried G-049-4) |
+| **REQ-040** Chapter slots from plan | #4 `test_chapters_canon.py`: plan Accept **materializes ≥1 ordered slots** (`test_plan_accept_materializes_slots`); re-accept **preserves drafted content**; slots listed with per-chapter status (planned/empty/drafted/needs-review/approved — L216 status tests); plan without outline materializes nothing; schema delta columns present. #7 T#46/50 + static: slots selectable in left-nav; `chapter_id` sent on the explicit POST (ARCH §4.7.2 body delta); no manual grid typing required (agent plan → slots). | ✅ |
+| **REQ-041** Chapter-by-chapter draft/review | #4: `test_agent_run_accepts_and_forwards_chapter_id`, `test_tasks_seed_manuscript_context_from_chapter` (run context = **that chapter's** content), `_chapter_content` novel-scoped lookup — foreign chapter cannot leak another novel's text; `test_patch_chapter_persists_content` + owner-scoped PATCH. #7 T#46–49: chapter-scoped stages + initial pick per §3.15; draft/review runs **submit `chapter_id` from the selected target**; Insert persists **only to the targeted chapter** via `PATCH chapters/{id}`; review renders a chapter-scope banner and **changes no manuscript text**. | ✅ (multi-slot "only chapter 2 filled, chapter 1 untouched" runtime walkthrough via browser — G-056-1; API-level isolation + scoping green) |
+| **REQ-042** Generated-content visibility | #4: canon Accept **materializes typed records** (Character/Creature/CanonRecord), re-accept idempotent, `test_canon_records_feed_novel_detail_and_gate` (GET detail exposes them; REQ-038 gate sees them), full record CRUD owner-scoped. #7 T#33–35: sections list records with name/type/status; rows carry **text status/provenance badges**; accepted artifact readable before Approve; T#21 panel rehydration on mount (accepted content readable after reload at the data layer). | ✅ |
+| **REQ-043** Empty states + manual creation | #7 T#33 (empty-state copy naming the section + creating action, inline Add, without displacing the center), T#34 (manual CRUD via shadcn Form/Dialog against owner-scoped endpoints). #4: manual creation persists server-side — `test_chapter_crud_manual`, `test_canon_record_crud`, `test_character_and_creature_crud`. | 🟡 (creation→visible→reload persistence proven at API + source layers; literal browser reload unexecuted — G-056-3) |
+| Amended REQ-030/031 no-auto-run | #3 `test_pure_read_no_enqueue_no_writes` (server side); #7 T#31 shell never imports run POSTs + T#40 single click site (client side); `test_get_stages_idempotent` (GET /stages writes nothing). | ✅ |
+| Amended REQ-032/034/036 | #3 `test_stages_api.py` 8/8: locked/already-approved 409, **advances exactly one stage**, full 8-stage pipeline one-`in_progress` invariant, agent-binding fields served; #7 T#51–60: all six agents served + rendered + dispatched, `final_checks` author-only, no-run-without-click, no guessed-agent controls. Baseline wiring tests from T-041/T-049 all still green inside #1. | ✅ |
+| DoD §9(iii) all five bullets | Mapped 1:1 above (left-nav IA / Propose / server-side gating incl. review-pair separation / chapter slots + scoped draft/review + persistent edits / visibility + empty states). | ✅/🟡 per rows |
+
+## 9.3 Security & AI-safety deltas for this increment
+
+- **Authorization on every new route:** `GET /propose-instruction` (404/403 owner-scoped + foreign `chapter_id` → 404), `PATCH /chapters/{id}`, chapter/character/creature/canon CRUD, artifact versions — all covered by passing owner-scoping tests (#3/#4). NFR-001 posture unchanged/extended ✅ at app level (RLS still untested against Postgres — carried).
+- **No side channels on read endpoints:** Propose GET verified by queue tripwire + table-count invariants; `stage_ready` verified pure-read.
+- **Prompt-injection surface:** Propose instructions are deterministic server-side templates over owner-scoped data (no new LLM call, no new untrusted-content-into-prompt path beyond the already-assessed `approved_*` as plain data). Adversarial eval still carried gap (G-049-4).
+- **Error copy:** 409 bodies carry static named messages + machine `code`; no secrets/PII in observed details.
+
+## 9.4 Defects
+
+**None.** All mandatory checks (#1–#8) exited 0 with expected counts; no observed behaviour contradicts REQ-037…REQ-043 or ARCH §9(iii).
+
+## 9.5 Recorded gaps / unexecuted checks (never counted as passes)
+
+- **G-056-1 (Medium, carried G-041-2/G-049-4):** No browser/E2E tier — the requirement's manual clauses (REQ-037 desktop-width walkthrough, REQ-038 per-stage blocked-copy visual check, REQ-042 post-reload visual walkthrough) are covered only by static/source + API evidence.
+- **G-056-2 (Low, carried G-049-4):** Live-provider smoke — the Propose **prefill** is deterministic (verified), but the quality of a Propose-submitted run's output through a real provider remains fake-tested only.
+- **G-056-3 (Low):** REQ-043/REQ-041 "persist after reload" clauses proven at the persistence layer (PATCH/CRUD round-trip tests) and source wiring; literal browser reload unexecuted.
+- **G-056-4 (Observation, not a failure):** `/novels/[id]` first-load JS grew 182 kB → **301 kB** (shadcn sidebar/dialog/command stack). No performance budget exists in REQUIREMENTS; flagged for orchestrator awareness only.
+- **Assumption A1:** implementation follows the documented safe reading (draft approval requires **≥1 chapter with real content**, whitespace-only rejected — `test_stage_ready_draft_requires_real_content`); A1 remains an open confirmation item in REQUIREMENTS §9 for the orchestrator, not a QA finding.
+- Allowlist note: compound/piped shell probes (e.g. pytest output through `Select-String`, `Get-Item`) were permission-rejected; the identical checks were run as plain allowlisted commands. No verification was skipped.
+
+## 9.6 Verdict against T-056 acceptance criteria
+
+| Criterion | Status |
+|---|---|
+| Backend pytest green (192+); frontend tsc/lint/test/build green | ✅ #1 192/192; #5–#8 exit 0 |
+| Approve gating server-side verified (409 per stage, approve_ready/approve_blocker) | ✅ #2 + #3 + #7 T#42–45 |
+| Propose no-auto-run verified; chapter-by-chapter verified; content visibility verified | ✅ #3 tripwire + #7 T#31/37–41; #4 + #7 T#46–50; #4 + #7 T#33–35/45 |
+| `docs/TEST_PLAN.md` updated with evidence + findings | ✅ this section |
+
+**T-056 overall: PASS** — recommended action for the orchestrator: attach evidence (kind `test`/`command`/`audit`, exit 0, verdict PASS) to T-056 and proceed with integration closure; the only standing follow-ups are the environment-tier gaps (browser/E2E, live-provider smoke — G-056-1/2/3, inherited) and the G-056-4 bundle-size observation. No production change is required.

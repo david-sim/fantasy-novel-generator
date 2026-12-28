@@ -29,6 +29,10 @@ from app.db.models import (  # noqa: E402
     ARTIFACT_KINDS,
     Artifact,
     ArtifactVersion,
+    CanonRecord,
+    Chapter,
+    Character,
+    Creature,
     Novel,
     Series,
     WorkflowStage,
@@ -60,7 +64,17 @@ def studio_engine(monkeypatch):
         poolclass=StaticPool,
         connect_args={"check_same_thread": False},
     )
-    for table in (Series.__table__, Novel.__table__, Artifact.__table__, ArtifactVersion.__table__, WorkflowStage.__table__):
+    for table in (
+        Series.__table__,
+        Novel.__table__,
+        Chapter.__table__,
+        Character.__table__,
+        Creature.__table__,
+        CanonRecord.__table__,
+        Artifact.__table__,
+        ArtifactVersion.__table__,
+        WorkflowStage.__table__,
+    ):
         table.create(engine)
     monkeypatch.setattr(artifacts_api, "engine", engine)
     monkeypatch.setattr(stages_api, "engine", engine)
@@ -417,22 +431,38 @@ def test_approve_endpoint_records_accepted_version_end_to_end(novel_id):
     assert get_approved_artifact(novel_id, "brief") == "The accepted brief"
 
 
-def test_approve_endpoint_without_accept_records_nothing(novel_id):
-    """Author-only / never-accepted stages still approve, with no pointer (REQ-032)."""
+def test_approve_endpoint_without_accept_is_gated(novel_id):
+    """ADR-016 (REQ-038): approve without the expected artifact is refused 409.
+
+    The response carries the named missing-artifact copy as ``detail`` plus
+    machine-readable ``code``/``artifact_kind``/``missing``, and the state
+    machine is left untouched (no bypass path).
+    """
     response = client.post(f"/api/novels/{novel_id}/stages/creative_brief/approve")
-    assert response.status_code == 200, response.text
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body["code"] == "expected_artifact_missing"
+    assert body["artifact_kind"] == "brief"
+    assert "No accepted brief yet" in body["detail"]
+    assert body["missing"] == body["detail"]
     stages = {s["stage_type"]: s for s in client.get(f"/api/novels/{novel_id}/stages").json()}
-    assert stages["creative_brief"]["approved_version_id"] is None
-    assert stages["world_and_cast"]["status"] == "in_progress"
+    assert stages["creative_brief"]["status"] == "in_progress"
+    assert stages["creative_brief"]["approve_ready"] is False
+    assert stages["world_and_cast"]["status"] == "locked"
 
 
 def test_approve_endpoint_explicit_pointer_is_respected(novel_id, studio_engine):
     """Additive body field pins the pointer instead of server resolution."""
     with Session(studio_engine) as session:
+        brief = _artifact(session, novel_id, "brief")
+        snapshot(session, brief.id, "accepted brief", origin="agent")
         a = _artifact(session, novel_id, "canon")
         pinned = snapshot(session, a.id, "pinned canon", origin="agent")
         pinned_id = pinned.id
         snapshot(session, a.id, "newer canon", origin="writer")
+        # The world_and_cast gate counts materialized typed records (§4.7.3).
+        session.add(Character(novel_id=novel_id, name="Kael"))
+        session.commit()
     assert client.post(f"/api/novels/{novel_id}/stages/creative_brief/approve").status_code == 200
     response = client.post(
         f"/api/novels/{novel_id}/stages/world_and_cast/approve",
@@ -446,6 +476,8 @@ def test_approve_endpoint_explicit_pointer_is_respected(novel_id, studio_engine)
 def test_approve_endpoint_rejects_foreign_pointer(novel_id, studio_engine):
     """An explicit pointer must be an ArtifactVersion of this novel, else 404 + no state change."""
     with Session(studio_engine) as session:
+        brief = _artifact(session, novel_id, "brief")
+        snapshot(session, brief.id, "accepted brief", origin="agent")
         other = Novel(owner_id=OWNER, title="Other Novel")
         session.add(other)
         session.commit()
@@ -461,17 +493,36 @@ def test_approve_endpoint_rejects_foreign_pointer(novel_id, studio_engine):
 
 
 def test_approve_endpoint_review_pair_records_own_versions(novel_id, studio_engine):
-    """Both story_editor stages record their own accepted review version (§4.5 rows 9)."""
+    """Both story_editor stages record their own accepted review version (§4.5 rows 9).
+
+    ADR-016: the ``review`` kind is shared, so recording is scoped by the
+    Accept provenance ``source_context.stage_type`` — approving
+    ``editorial_passes`` never reuses ``structural_review``'s version.
+    """
     with Session(studio_engine) as session:
         a = _artifact(session, novel_id, "review")
         artifact_id = a.id
-        v1 = snapshot(session, artifact_id, "structural findings", origin="agent")
+        v1 = snapshot(session, artifact_id, "structural findings", origin="agent",
+                      source_context={"run_id": "r-1", "stage_type": "structural_review"})
         v1_id = v1.id
+    # Seed the earlier stages' gate artifacts.
+    with Session(studio_engine) as session:
+        brief = _artifact(session, novel_id, "brief")
+        snapshot(session, brief.id, "accepted brief", origin="agent")
+        session.add(Character(novel_id=novel_id, name="Kael"))
+        session.add(Chapter(novel_id=novel_id, chapter_number=1, title="One", content="Drafted prose."))
+        session.commit()
     for stage_type in ("creative_brief", "world_and_cast", "story_design", "draft"):
         assert client.post(f"/api/novels/{novel_id}/stages/{stage_type}/approve").status_code == 200
     assert client.post(f"/api/novels/{novel_id}/stages/structural_review/approve").status_code == 200
+    # Approving editorial_passes is NOT satisfied by structural_review's
+    # tagged findings — the gate refuses until an editorial-tagged Accept exists.
+    refused = client.post(f"/api/novels/{novel_id}/stages/editorial_passes/approve")
+    assert refused.status_code == 409
+    assert refused.json()["code"] == "expected_artifact_missing"
     with Session(studio_engine) as session:
-        v2 = snapshot(session, artifact_id, "line-copy suggestions", origin="agent")
+        v2 = snapshot(session, artifact_id, "line-copy suggestions", origin="agent",
+                      source_context={"run_id": "r-2", "stage_type": "editorial_passes"})
         v2_id = v2.id
     assert client.post(f"/api/novels/{novel_id}/stages/editorial_passes/approve").status_code == 200
 

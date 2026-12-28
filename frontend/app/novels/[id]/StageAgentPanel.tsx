@@ -5,10 +5,12 @@ import { createClient } from "@/lib/supabaseClient";
 import {
   acceptArtifactKindFor,
   agentDisplayName,
+  approveGateFor,
   approveStage,
   createAgentRun,
   getAcceptedArtifact,
   getAgentRun,
+  getProposeInstruction,
   humanizeIdentifier,
   modePresentation,
   normalizeArchitectOutline,
@@ -17,10 +19,15 @@ import {
   normalizeReadinessChecklist,
   normalizeWorldCastProposals,
   persistAcceptedArtifact,
+  updateChapter,
   type AgentRunStatus,
+  type ChapterOut,
   type Stage,
   type StageStatus,
 } from "@/lib/api";
+import { isChapterScopedStage, pickInitialChapter } from "@/lib/sections";
+import { Badge } from "@/components/ui/badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { DraftingResults } from "./DraftingPanel";
 import { StoryEditorResults } from "./ReviewPanel";
 
@@ -66,7 +73,7 @@ const POLL_INTERVAL_MS = 2500;
 const STILL_WORKING_AFTER_MS = 45000;
 
 /* --------------------------------------------------------------------------
- * Shared stage presentation (used by StageRail as well).
+ * Shared stage presentation (consumed by NovelStudioShell's stage nav).
  * ------------------------------------------------------------------------ */
 
 /** Stage display labels used only when the served mapping lacks `label`. */
@@ -168,13 +175,26 @@ interface AcceptContext {
   kind: string;
   /** Run the candidate came from — recorded as version provenance. */
   runId: string | null;
+  /**
+   * Owning stage_type, recorded in `source_context` so the two shared-`review`
+   * stages gate Approve independently (ARCHITECTURE §4.7.3, ADR-016).
+   */
+  stageType?: string | null;
   /** Lets the panel update its rehydrated snapshot after a save. */
   onAccepted: (versionNumber: number, content: string) => void;
 }
 
 async function persistAccept(accept: AcceptContext, content: string) {
   const token = await getAccessToken();
-  return persistAcceptedArtifact(accept.novelId, accept.kind, content, accept.runId, token);
+  return persistAcceptedArtifact(
+    accept.novelId,
+    accept.kind,
+    content,
+    accept.runId,
+    token,
+    "agent",
+    accept.stageType ?? null
+  );
 }
 
 /**
@@ -782,6 +802,9 @@ function ResultRegion({
   mode,
   result,
   accept,
+  novelId,
+  targetChapter = null,
+  onChapterSaved,
 }: {
   agentId: string;
   runId: string;
@@ -790,6 +813,12 @@ function ResultRegion({
   /** Null while rehydrating saved work (nothing left to accept) or when the
    * served stage has no artifact kind to persist. */
   accept: AcceptContext | null;
+  /** Novel the chapter insert persists into (PATCH /api/novels/{id}/chapters). */
+  novelId: number;
+  /** Chapter the run targeted (§3.15): Insert persists into this slot only. */
+  targetChapter?: ChapterOut | null;
+  /** Notify the shell that chapter rows changed server-side. */
+  onChapterSaved?: () => void;
 }) {
   switch (agentId) {
     case "brief_coach":
@@ -799,9 +828,17 @@ function ResultRegion({
     case "story_architect":
       return <StoryArchitectView result={result} accept={accept} />;
     case "drafting_partner":
-      // Insert already persists to the manuscript (`Chapter` rows) — the
-      // existing DraftingPanel path is preserved (DESIGN_SPEC §3.10/§3.11).
-      return <DraftingResults runId={runId} result={result} />;
+      // Insert now persists per chapter via PATCH /chapters/{id}
+      // (ARCHITECTURE §4.7.4, UI-ADR-9 — fixes the local-only insert defect).
+      return (
+        <DraftingResults
+          runId={runId}
+          result={result}
+          novelId={novelId}
+          chapter={targetChapter ?? null}
+          onSaved={onChapterSaved}
+        />
+      );
     case "story_editor":
       return (
         <div className="mt-4">
@@ -819,6 +856,13 @@ function ResultRegion({
                 buildContent={() => JSON.stringify(result ?? {})}
               />
             </div>
+          )}
+          {targetChapter && (
+            <p role="status" className="mt-2 rounded bg-blue-50 px-3 py-2 text-xs text-blue-900">
+              This review was scoped to Chapter {targetChapter.chapter_number}
+              {targetChapter.title ? `: ${targetChapter.title}` : ""} — the findings reference that
+              chapter only, and no manuscript text was changed by the run (REQ-033/041).
+            </p>
           )}
           <StoryEditorResults runId={runId} mode={mode} result={result} />
         </div>
@@ -1139,6 +1183,15 @@ export interface StageAgentPanelProps {
   stages: Stage[];
   /** Ask the rail to re-fetch the stages (after an approval). */
   onStagesChanged?: () => void | Promise<void>;
+  /**
+   * Ordered chapter slots (DESIGN_SPEC §3.15): at draft/review stages the
+   * work panel is chapter-scoped and these feed the target selector.
+   */
+  chapters?: ChapterOut[];
+  /** Chapter the author last selected in the left nav (default run target). */
+  focusedChapterId?: number | null;
+  /** Ask the shell to re-fetch chapter/record rows (Insert persistence etc.). */
+  onChaptersChanged?: () => void | Promise<void>;
 }
 
 export default function StageAgentPanel({
@@ -1146,6 +1199,9 @@ export default function StageAgentPanel({
   stage,
   stages,
   onStagesChanged,
+  chapters = [],
+  focusedChapterId = null,
+  onChaptersChanged,
 }: StageAgentPanelProps) {
   const fieldId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -1159,6 +1215,36 @@ export default function StageAgentPanel({
   const visual = stageStatusVisual(stage.status);
   const isLocked = stage.status === "locked";
   const canApprove = APPROVABLE_STATUSES.includes(stage.status);
+
+  // Approve gating from the served readiness fields (UI-ADR-8 / REQ-038):
+  // enabled only when `approve_ready` is true; disabled with the named
+  // missing-artifact blocker otherwise. The backend 409 is the real gate.
+  const gate = approveGateFor(stage);
+
+  // Chapter-scoped workbench (DESIGN_SPEC §3.15, UI-ADR-9): draft and the two
+  // story_editor review stages target one chapter slot at a time.
+  const chapterScoped = isChapterScopedStage(stage.stage_type);
+  const [targetChapterId, setTargetChapterId] = useState<number | null>(null);
+  const orderedChaptersMemo = useMemo(
+    () => [...chapters].sort((a, b) => a.chapter_number - b.chapter_number),
+    [chapters]
+  );
+  const targetChapter = useMemo(
+    () => orderedChaptersMemo.find((chapter) => chapter.id === targetChapterId) ?? null,
+    [orderedChaptersMemo, targetChapterId]
+  );
+  // Default target: the chapter focused in the left nav, else the first
+  // undrafted slot (§3.15). An explicit pick survives chapter refreshes.
+  useEffect(() => {
+    if (!chapterScoped || orderedChaptersMemo.length === 0) {
+      if (targetChapterId !== null) setTargetChapterId(null);
+      return;
+    }
+    const exists = orderedChaptersMemo.some((chapter) => chapter.id === targetChapterId);
+    if (!exists) {
+      setTargetChapterId(pickInitialChapter(orderedChaptersMemo, focusedChapterId)?.id ?? null);
+    }
+  }, [chapterScoped, orderedChaptersMemo, focusedChapterId, targetChapterId]);
 
   // Accept→persist contract for this stage (DESIGN_SPEC §3.11). The draft
   // stage's "manuscript" kind is persisted through chapter inserts
@@ -1180,6 +1266,10 @@ export default function StageAgentPanel({
   const [approving, setApproving] = useState(false);
   const [stillWorking, setStillWorking] = useState(false);
   const startedAtRef = useRef<number | null>(null);
+  // Propose-first flow (DESIGN_SPEC §3.13): the GET prefill state machine —
+  // idle → prefilling → prefilled | prefill-error. It NEVER submits a run.
+  const [prefillState, setPrefillState] = useState<"idle" | "prefilling" | "prefilled">("idle");
+  const [prefillError, setPrefillError] = useState<string | null>(null);
   // Rehydrated accepted artifact for this stage's kind (UI-ADR-5): updated on
   // mount and after each successful Accept.
   const [acceptedSnapshot, setAcceptedSnapshot] = useState<{
@@ -1196,6 +1286,10 @@ export default function StageAgentPanel({
   }, []);
 
   useEffect(() => stopPolling, [stopPolling]);
+
+  // Workbench tab state (DESIGN_SPEC §3.17: Tabs split the generation
+  // controls from the accepted-artifact view for pre-approve visibility).
+  const [workbenchTab, setWorkbenchTab] = useState("generate");
 
   // Rehydrate the author's accepted work on mount so a reload shows the saved
   // brief/canon/plan/review/checklist instead of an empty panel (§3.11).
@@ -1228,6 +1322,7 @@ export default function StageAgentPanel({
           novelId,
           kind: artifactKind,
           runId,
+          stageType: stage.stage_type,
           onAccepted: (versionNumber, content) => {
             let parsed: Record<string, unknown> | null = null;
             try {
@@ -1239,6 +1334,9 @@ export default function StageAgentPanel({
               parsed = null;
             }
             setAcceptedSnapshot({ kind: artifactKind, versionNumber, content: parsed });
+            // Accepting may complete the stage's expected artifact — refresh
+            // the served approve_ready/approve_blocker (ARCHITECTURE §4.7.3).
+            void onStagesChanged?.();
           },
         }
       : null;
@@ -1294,6 +1392,9 @@ export default function StageAgentPanel({
           instruction: instruction.trim(),
           mode: mode ?? null,
           selected_text: selectedText.trim() ? selectedText : null,
+          // Per-chapter targeting (REQ-040/041): draft/review runs carry the
+          // selected slot so generation/review is scoped to that chapter only.
+          chapter_id: chapterScoped && targetChapter ? targetChapter.id : null,
         },
         token
       );
@@ -1318,6 +1419,42 @@ export default function StageAgentPanel({
     }
   }
 
+  /**
+   * Propose (DESIGN_SPEC §3.13, UI-ADR-7, REQ-039): one click fetches the
+   * server-built instruction via `GET /propose-instruction` (a pure read that
+   * enqueues nothing) and fills the editable field. The author reviews/edits
+   * it and only an explicit Ask/Run press POSTs a single run — never on
+   * render, navigation or approval (REQ-031). On error the empty field is
+   * restored to the Start/Ask semantics.
+   */
+  async function handlePropose() {
+    if (typeof agentId !== "string") return;
+    setPrefillError(null);
+    setActionError(null);
+    setPrefillState("prefilling");
+    try {
+      const token = await getAccessToken();
+      const proposal = await getProposeInstruction(
+        novelId,
+        {
+          stage_type: stage.stage_type,
+          mode: mode ?? null,
+          chapter_id: chapterScoped && targetChapter ? targetChapter.id : null,
+        },
+        token
+      );
+      setInstruction(proposal.instruction ?? "");
+      setPrefillState("prefilled");
+    } catch (err) {
+      setPrefillState("idle");
+      setPrefillError(
+        err instanceof Error
+          ? `${err.message} You can still type your own instruction and ask.`
+          : "Could not prepare a proposal instruction. You can still type your own and ask."
+      );
+    }
+  }
+
   async function handleApprove() {
     setActionError(null);
     setNotice(null);
@@ -1329,7 +1466,11 @@ export default function StageAgentPanel({
       await onStagesChanged?.();
       focusHeading(headingRef);
     } catch (err) {
+      // The server-side gate answers 409 with the named missing-artifact
+      // message (ApiError carries `detail`); show it verbatim (REQ-038) and
+      // re-read stages in case the decision changed in another tab.
       setActionError(err instanceof Error ? err.message : `Failed to approve ${name}.`);
+      await onStagesChanged?.();
     } finally {
       setApproving(false);
     }
@@ -1364,9 +1505,12 @@ export default function StageAgentPanel({
             <span className="ml-2 text-sm font-normal text-gray-500">· {displayName}</span>
           )}
         </h3>
-        <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${visual.badge}`}>
+        <Badge
+          variant="outline"
+          className={`rounded-full px-2 py-0.5 text-xs font-medium ${visual.badge}`}
+        >
           {visual.label}
-        </span>
+        </Badge>
       </div>
       {stage.status === "approved" && stage.approved_version_id !== null && (
         <p className="mt-1 text-xs text-gray-500">Approved version: v{stage.approved_version_id}</p>
@@ -1438,10 +1582,61 @@ export default function StageAgentPanel({
       {!isLocked && typeof agentId === "string" && (
         <div className="mt-3 space-y-3">
           <p className="text-sm text-gray-500">
-            Ask {displayName} for a candidate or findings. Nothing changes in your story until you
-            accept it yourself — accepting saves it to your novel as a durable, provisional artifact
-            version (it reloads with your accepted work), and it never approves the stage.
+            Ask {displayName} for a candidate or findings — or press{" "}
+            <span className="font-medium">Propose</span> to auto-draft the instruction from your
+            novel and approved work (editable; nothing runs until you press{" "}
+            <span className="font-medium">Ask</span>). Nothing changes in your story until you
+            accept it yourself — accepting saves it to your novel as a durable, provisional
+            artifact version (it reloads with your accepted work), and it never approves the
+            stage.
           </p>
+
+          {/* Chapter target selector (§3.15, UI-ADR-9): draft/review runs and
+              the persisted Insert target one chapter slot. */}
+          {chapterScoped && orderedChaptersMemo.length > 0 && (
+            <div>
+              <label htmlFor={`${fieldId}-chapter-target`} className="block text-sm font-medium text-gray-700">
+                Working on chapter
+              </label>
+              <select
+                id={`${fieldId}-chapter-target`}
+                value={targetChapterId ?? ""}
+                onChange={(event) => setTargetChapterId(Number(event.target.value))}
+                disabled={busy}
+                className="mt-1 w-full rounded border border-gray-300 bg-white px-3 py-1.5 text-sm disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
+                {orderedChaptersMemo.map((chapter) => (
+                  <option key={chapter.id} value={chapter.id}>
+                    {`Chapter ${chapter.chapter_number}${chapter.title ? `: ${chapter.title}` : ""}`}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-xs text-gray-500" aria-live="polite">
+                {stage.stage_type === "draft"
+                  ? "Runs draft into this chapter only; inserting a candidate saves it here on the server — other chapters stay untouched."
+                  : "Findings reference this chapter only; a review run never changes manuscript text."}
+              </p>
+            </div>
+          )}
+          {chapterScoped && orderedChaptersMemo.length === 0 && (
+            <p className="rounded bg-gray-50 px-3 py-2 text-sm text-gray-600" role="status">
+              No chapter slots yet — approve Story Design or add a chapter first, then pick the
+              chapter to work on.
+            </p>
+          )}
+
+          {/* Workbench Tabs (§3.17): generation controls vs the accepted artifact. */}
+          <Tabs value={workbenchTab} onValueChange={setWorkbenchTab}>
+            <TabsList aria-label={`${name} workbench`}>
+              <TabsTrigger value="generate">Propose / Ask</TabsTrigger>
+              {artifactKind !== null && (
+                <TabsTrigger value="accepted">
+                  Accepted {artifactKind}
+                  {acceptedSnapshot?.kind === artifactKind ? ` v${acceptedSnapshot.versionNumber}` : ""}
+                </TabsTrigger>
+              )}
+            </TabsList>
+            <TabsContent value="generate" className="space-y-3">
 
           {/* Mode selector only where the served stage offers modes (REQ-035). */}
           {modes.length > 0 && (
@@ -1472,12 +1667,46 @@ export default function StageAgentPanel({
             <textarea
               id={`${fieldId}-instruction`}
               rows={3}
-              placeholder={mode ? modePresentation(mode).placeholder : `Describe what ${displayName} should focus on…`}
+              spellCheck
+              aria-describedby={`${fieldId}-instruction-status`}
+              placeholder={
+                prefillState === "prefilling"
+                  ? "Preparing proposal instruction…"
+                  : mode
+                    ? modePresentation(mode).placeholder
+                    : `Describe what ${displayName} should focus on…`
+              }
               value={instruction}
-              onChange={(event) => setInstruction(event.target.value)}
-              disabled={busy}
+              onChange={(event) => {
+                setInstruction(event.target.value);
+                if (prefillState === "prefilled") setPrefillState("idle");
+              }}
+              disabled={busy || prefillState === "prefilling"}
               className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm leading-relaxed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
             />
+            {/* Prefill states (DESIGN_SPEC §3.13): prefilling / prefilled /
+                prefill-error — the field stays author-editable either way. */}
+            <p id={`${fieldId}-instruction-status`} aria-live="polite" className="contents">
+              {prefillState === "prefilling" && (
+                <span className="mt-1 flex items-center gap-2 text-xs text-gray-500">
+                  <span
+                    aria-hidden="true"
+                    className="inline-block h-3 w-3 animate-spin motion-reduce:animate-none rounded-full border-2 border-gray-400 border-t-transparent"
+                  />
+                  Preparing proposal instruction…
+                </span>
+              )}
+              {prefillState === "prefilled" && (
+                <span className="mt-1 block text-xs text-gray-600">
+                  Auto-generated from your novel and approved work — edit it if you like.
+                </span>
+              )}
+              {prefillError && (
+                <span role="alert" className="mt-1 block text-xs text-red-700">
+                  {prefillError}
+                </span>
+              )}
+            </p>
           </div>
 
           {/* Passage-based agents are exactly the mode-carrying stages
@@ -1517,20 +1746,34 @@ export default function StageAgentPanel({
           )}
 
           <div className="flex flex-wrap items-center gap-3">
+            {/* Propose beside Start/Ask (§3.13, UI-ADR-7): GETs the
+                server-built instruction into the editable field only — both
+                controls submit exactly one run, and only on press. */}
+            <button
+              type="button"
+              onClick={() => void handlePropose()}
+              disabled={busy || prefillState === "prefilling"}
+              aria-label={`Propose an instruction for ${displayName}`}
+              className="rounded bg-indigo-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
+            >
+              {prefillState === "prefilling" ? "Preparing…" : "Propose"}
+            </button>
             <button
               ref={startButtonRef}
               type="button"
               onClick={() => void handleAsk()}
-              disabled={busy || !instruction.trim()}
+              disabled={busy || !instruction.trim() || prefillState === "prefilling"}
               aria-label={
                 mode ? `Ask ${displayName} — ${modePresentation(mode).label}` : `Ask ${displayName}`
               }
-              className="rounded bg-indigo-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
+              className="rounded border border-indigo-600 bg-white px-4 py-1.5 text-sm font-medium text-indigo-700 hover:bg-indigo-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
             >
               {busy ? "Working…" : `Ask ${displayName}`}
             </button>
-            {!instruction.trim() && !busy && (
-              <span className="text-xs text-gray-500">Write an instruction to enable the request.</span>
+            {!instruction.trim() && !busy && prefillState !== "prefilling" && (
+              <span className="text-xs text-gray-500">
+                Propose an instruction or write one to enable the request.
+              </span>
             )}
           </div>
 
@@ -1552,6 +1795,9 @@ export default function StageAgentPanel({
               mode={runMode}
               result={runResult}
               accept={acceptContext}
+              novelId={novelId}
+              targetChapter={chapterScoped ? targetChapter : null}
+              onChapterSaved={() => void onChaptersChanged?.()}
             />
           )}
           {!busy &&
@@ -1562,18 +1808,18 @@ export default function StageAgentPanel({
               <div className="mt-4 rounded border border-green-200 bg-green-50/60 p-3">
                 <p aria-live="polite" className="text-sm text-green-900">
                   Accepted — saved as {acceptedSnapshot.kind} v{acceptedSnapshot.versionNumber}.
-                  Showing your accepted work from the server. A new request produces a fresh
-                  candidate, and Approve remains a separate action.
+                  Showing your accepted work from the server (see the “Accepted {artifactKind}”
+                  tab). A new request produces a fresh candidate, and Approve remains a separate
+                  action.
                 </p>
-                {acceptedSnapshot.content ? (
-                  <ResultRegion
-                    agentId={agentId}
-                    runId="accepted"
-                    mode={null}
-                    result={acceptedSnapshot.content}
-                    accept={null}
-                  />
-                ) : (
+                <button
+                  type="button"
+                  onClick={() => setWorkbenchTab("accepted")}
+                  className="mt-2 rounded border border-green-600 bg-white px-3 py-1 text-xs font-medium text-green-800 hover:bg-green-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-600"
+                >
+                  Review the accepted {artifactKind}
+                </button>
+                {acceptedSnapshot.content === null && (
                   <p className="mt-1 text-xs text-green-900/80">
                     The accepted version is durable on the server, but this backend build does not
                     return version content yet, so it cannot be re-displayed here.
@@ -1585,28 +1831,97 @@ export default function StageAgentPanel({
             runStatus === null &&
             !actionError &&
             !(artifactKind !== null && acceptedSnapshot?.kind === artifactKind) && (
-              <p className="text-sm text-gray-500">No run yet. Ask {displayName} to get started.</p>
+              <p className="text-sm text-gray-500">
+                No run yet. Press Propose to start from an auto-written instruction, or ask{" "}
+                {displayName} in your own words.
+              </p>
             )}
+            </TabsContent>
+
+            {/* Accepted-artifact tab — pre-approve visibility (REQ-038): the
+                rehydrated accepted artifact (UI-ADR-5) is rendered here, so
+                the author always sees it before Approve enables. */}
+            {artifactKind !== null &&
+              acceptedSnapshot !== null &&
+              acceptedSnapshot.kind === artifactKind && (
+                <TabsContent value="accepted" className="space-y-3">
+                  <div className="rounded border border-green-200 bg-green-50/60 p-3">
+                    <p aria-live="polite" className="text-sm text-green-900">
+                      Your accepted {artifactKind} v{acceptedSnapshot.versionNumber} —
+                      rehydrated from the artifacts API. Review it before Approve; Approving the
+                      stage stays a separate action.
+                    </p>
+                    {acceptedSnapshot.content ? (
+                      <ResultRegion
+                        agentId={agentId}
+                        runId="accepted"
+                        mode={null}
+                        result={acceptedSnapshot.content}
+                        accept={null}
+                        novelId={novelId}
+                        targetChapter={null}
+                      />
+                    ) : (
+                      <p className="mt-1 text-xs text-green-900/80">
+                        The accepted version is durable on the server, but this backend build does
+                        not return version content yet, so it cannot be re-displayed here.
+                      </p>
+                    )}
+                  </div>
+                </TabsContent>
+              )}
+          </Tabs>
         </div>
       )}
 
       {/* 3c. Approve — distinct secondary control, only when the stage awaits
-          a decision (REQ-032). Never rendered for locked stages. */}
+          a decision (REQ-032). Never rendered for locked stages. Enabled only
+          from the served `approve_ready` (UI-ADR-8 / REQ-038); when blocked,
+          the button is disabled + described by the named missing-artifact
+          message, and the server-side 409 stays the actual gate. */}
       {!isLocked && canApprove && (
-        <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-gray-100 pt-3">
-          <button
-            type="button"
-            onClick={() => void handleApprove()}
-            disabled={approving}
-            aria-label={`Approve ${name}`}
-            className="rounded border-2 border-emerald-600 bg-white px-4 py-1.5 text-sm font-semibold text-emerald-700 hover:bg-emerald-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 disabled:opacity-50"
-          >
-            {approving ? "Approving…" : `Approve ${name}`}
-          </button>
-          <span className="text-xs text-gray-500">
-            Approves this stage and unlocks the next one. Accepting a candidate is separate and
-            never approves automatically.
-          </span>
+        <div className="mt-4 space-y-2 border-t border-gray-100 pt-3">
+          {!gate.enabled && gate.blocker && (
+            <p
+              id={`${fieldId}-approve-blocker`}
+              role="status"
+              aria-live="polite"
+              className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+            >
+              {gate.blocker}
+            </p>
+          )}
+          {gate.enabled &&
+            artifactKind !== null &&
+            acceptedSnapshot !== null &&
+            acceptedSnapshot.kind === artifactKind &&
+            acceptedSnapshot.content !== null && (
+              <button
+                type="button"
+                onClick={() => setWorkbenchTab("accepted")}
+                className="rounded text-xs font-medium text-green-800 underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-600"
+              >
+                Review the accepted {artifactKind} before approving
+              </button>
+            )}
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => void handleApprove()}
+              disabled={approving || !gate.enabled}
+              aria-disabled={approving || !gate.enabled}
+              aria-describedby={!gate.enabled ? `${fieldId}-approve-blocker` : undefined}
+              aria-label={`Approve ${name}`}
+              className="rounded border-2 border-emerald-600 bg-white px-4 py-1.5 text-sm font-semibold text-emerald-700 hover:bg-emerald-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 disabled:opacity-50"
+            >
+              {approving ? "Approving…" : `Approve ${name}`}
+            </button>
+            <span className="text-xs text-gray-500">
+              {gate.enabled
+                ? "Approves this stage and unlocks the next one. Accepting a candidate is separate and never approves automatically."
+                : "Approve unlocks once this stage's expected artifact exists."}
+            </span>
+          </div>
         </div>
       )}
     </section>

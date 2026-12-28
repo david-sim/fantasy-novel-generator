@@ -1,12 +1,16 @@
 # Fantasy Novel Writing Studio — Architecture
 
 **Status:** Draft for architecture
-**Version:** 0.3
+**Version:** 0.5
 **Date:** 2026-12-28
 **Product name:** Fantasy Novel Writing Studio (working title)
 **Related requirements:** [`REQUIREMENTS.md`](REQUIREMENTS.md), [`DESIGN_SPEC.md`](DESIGN_SPEC.md)
 
+> **Change (v0.5):** added §4.7.7 (shadcn/ui component mapping for the UX redesign — copy-in components over Radix + Tailwind) and ADR-018 (adopt shadcn/ui; rationale, dependency model, rejected alternatives) for REQ-037/REQ-043.
+>
 > **Change (v0.3):** added §4.5 (artifact `kind` contract and accept→persist→retrieve wiring for REQ-029/REQ-033/REQ-036), §6.1 (output-schema strict-mode contract and lint, ADR-011), the standing architect definition-of-done checklist (§9), and ADR-011/ADR-012.
+>
+> **Change (v0.4):** added §4.7 (UX redesign for REQ-037–REQ-043 — left-navigation panel + center work panel IA; Propose-first auto-instruction; server-side `stage_ready` approve gating with named missing-artifact messages and pre-approve visibility; chapter slots + per-chapter draft/review; typed canon/character/creature CRUD + empty states) plus ADR-013–ADR-017 and the extended definition-of-done items (§9.iii).
 >
 > **Change (v0.2):** added §4.1–§4.4 — the workflow stage state machine (first stage `in_progress` on creation; `approve_stage` locked/approved guard; invariants), the single source of truth for the stage→agent/mode mapping exposed via `GET /api/novels/{id}/stages`, the API deltas, and a verification plan for REQ-029–REQ-036.
 
@@ -94,9 +98,10 @@ Current repository baseline (SQLAlchemy, `backend/app/db/models.py`) and its int
 | Existing model | Notes toward the target model |
 |---|---|
 | `Novel` | `owner_id` (Supabase `sub`), title/genre/tone/themes/synopsis. Extends to `Book/Story` with optional `Series` parent, stage status, and version links. |
-| `Chapter` | `novel_id`, `chapter_number`, `title`, `beat_outline`, `content`, `summary`. Extends to versioned `Chapter/Scene` with POV and continuity references. |
-| `Character` | `novel_id`, `name`, `role`, `backstory`, `personality`, `abilities`, `arc_summary`. Becomes a typed `Canon Record`. |
-| `Creature` | `novel_id`, `name`, `species_type`, `ecology`, `magical_traits`, `lore_description`. Becomes a typed `Canon Record`. |
+| `Chapter` | `novel_id`, `chapter_number`, `title`, `beat_outline`, `content`, `summary`. Extends to versioned `Chapter/Scene` with POV and continuity references; **v0.4 (§4.7.4)** adds nullable slot columns `pov`, `tense`, `word_count_target`, `goal`, `obstacle`, `outcome` (ordered slot index = `chapter_number`; `status` is derived, not stored). Content persists per chapter via `PATCH /novels/{id}/chapters/{id}`. |
+| `Character` | `novel_id`, `name`, `role`, `backstory`, `personality`, `abilities`, `arc_summary`. Becomes a typed `Canon Record`; gains CRUD (§4.7.5). |
+| `Creature` | `novel_id`, `name`, `species_type`, `ecology`, `magical_traits`, `lore_description`. Becomes a typed `Canon Record`; gains CRUD (§4.7.5). |
+| `CanonRecord` | **New (v0.4, §4.7.5)** — typed, owner-scoped non-character/creature world/cast record: `record_type` (place/faction/magic_rule/timeline_event/terminology/relationship/knowledge/other), `name`, `content`, `status`, `provenance`, version link. Characters/creatures remain in their own tables; the `canon` artifact remains the downstream-feed container. |
 | `AgentLog` | `novel_id`, `agent_name` enum, `status`, summaries, `thoughts`, `error_message`. Refactored to `Agent Run` with no private reasoning stored. |
 | `GenerationJob` | `id` = RQ job id (UUID), `novel_id`, `status` (queued/running/succeeded/failed), `error_message`, `chapter_count`, `feedback_score`. Extends to generic agent/export job with idempotency key. |
 | `LoreEmbedding` | `novel_id`, `collection_name`, `text`, `doc_metadata` JSON, `embedding` vector (1536). Remains the retrieval index (owner/project-filtered). |
@@ -253,6 +258,157 @@ Standing verification assertions (also in §9):
 - **Approve records version:** after Accept→Approve, `approved_version_id` points at the accepted version; editing upstream and re-approving versions the artifact and marks downstream `needs_review` without rewriting (REQ-027).
 - **Strict-mode/schema lint (ADR-011):** no 400 across all six agents (Architecture §9).
 
+### 4.7 UX redesign — left-navigation IA, Propose-first, approve gating, chapter slots (REQ-037–REQ-043)
+
+The connected flow (REQ-029–REQ-036) works but stacks navigation lists and content into one center column. §4.7 fixes the shell and adds the three confirmed UX decisions (§4.3 of `REQUIREMENTS.md`): a persistent left-navigation panel and a center work panel; per-stage approve gating on the expected artifact with a named missing-artifact message enforced server-side; and a one-click **Propose** action that runs the mapped agent with an auto-generated, author-editable instruction. It also adds chapter slots + per-chapter draft/review, and typed content visibility/CRUD. This section is the authoritative contract for REQ-037–REQ-043 (and the amended REQ-030/031/032/034/036); ADR-013–ADR-017 record the decisions.
+
+#### 4.7.1 Section model and left-navigation / center-panel IA (REQ-037)
+
+The Story Studio shell becomes two fixed regions: a persistent **left navigation panel** and a **center work panel**. Navigation lists are never stacked inside the center column above the selected content (§4.3.4).
+
+**Section model.** A single *section key* selects what the center panel shows:
+
+| Section kind | Key form | Center panel content | Data source |
+|---|---|---|---|
+| Stage workbench | `stage:{stage_type}` | `StageAgentPanel` (inputs + generation + accepted artifact), or `final_checks` record form | `GET /stages` + `POST /propose-instruction` + artifacts API (rehydrate) |
+| Chapter | `chapter:{chapter_id}` | read-edit the chapter's manuscript content; at `draft`/review stages this is the draft/review target | `GET /novels/{id}/chapters` (enriched) |
+| Character | `character:{character_id}` | read-edit one character record | `GET /novels/{id}` + `PATCH /characters/{id}` |
+| Creature | `creature:{creature_id}` | read-edit one creature record | `GET /novels/{id}` + `PATCH /creatures/{id}` |
+| Canon record | `canon:{record_id}` | read-edit one non-character/creature world/cast record | `GET /novels/{id}/canon-records` |
+
+**Selection state — URL query param (ADR-017).** The selected section lives in the `?section=` query of `/novels/[id]`, owned by a client **`NovelStudioShell`** component using `useRouter`/`useSearchParams` (wrapped in a `<Suspense>` boundary). Rationale: (a) REQ-042 requires the selected character/creature/canon/chapter to reopen in the center after reload — a query param survives reload without extra client persistence; (b) selection changes are `router.replace` shallow navigations (no server re-render, no progress-bar flash); (c) deep-links are shareable. The initial selection (no `?section=`) defaults, server-side, to the first `in_progress`/`needs_review` stage, else stage 1 (mirrors `StageRail.pickInitialStage`). Rejected: pure `useState` (loses selection on reload, fails REQ-042) and a top-level layout route per section (`/novels/[id]/chapters/…`, heavier, duplicates shell).
+
+**Component structure (design-only; no code change here).**
+
+```text
+app/novels/[id]/page.tsx            (server) session redirect + getNovel + getStages,
+                                    passes novel + stages into the client shell
+  └─ NovelStudioShell (client)       owns `?section=`, renders the grid
+       ├─ LeftNav (client)            persistent left panel
+       │    ├─ Stages list            8 stage entries + status badge + agent label (served mapping)
+       │    ├─ Chapters section       ordered chapter slots + derived per-chapter status
+       │    ├─ Characters section     character records (name, role)
+       │    ├─ Creatures section      creature records (name, species)
+       │    └─ World & Cast section   canon records grouped by type
+       └─ CenterWork (client)         exactly one selected section's view
+            ├─ StageAgentPanel          (existing; gains Propose + approve-gate awareness)
+            ├─ ChapterEditor            chapter read/author/edit + (at draft/review) target indicator
+            ├─ CharacterRecordView / CreatureRecordView
+            └─ CanonRecordView
+```
+
+The server component keeps doing the session redirect and initial `getNovel` (novel fields + `chapters` + `characters` + `creatures`) and `getStages`; the client shell never re-derives the stage→agent binding (unchanged UI-ADR-1). Each left-nav entry is a link/button that calls `router.replace('?section=' + key, { scroll: false })`; the center panel reads the key and renders the matching view. Selecting an item must never start a run (REQ-031).
+
+#### 4.7.2 Propose-first — auto-generated, author-editable instruction (REQ-039)
+
+**Propose = Start with a pre-filled instruction.** Every unlocked agent stage (§4.1, stages 1–7) offers **Propose** beside **Start/Ask**. Propose does not run anything on render: it fetches a server-built instruction, places it into the (editable) instruction field, and the author presses *Run* (Propose submit) to enqueue exactly one run. `final_checks` has no agent and no Propose (REQ-029 exception).
+
+**Where the instruction is built — a read-only backend helper (ADR-013).**
+
+- `GET /api/novels/{novel_id}/propose-instruction?stage_type=<st>&mode=<m>&chapter_id=<cid>` — a pure read that returns `{ instruction: string }`. It is built by `app/services/propose.py → build_propose_instruction(novel_id, stage_type, mode, chapter_id)` from **owner/project data only**:
+  1. **Novel fields** — title; genre, tone, themes, synopsis (each only when present; synopsis truncated to a bounded length, NFR-007).
+  2. **Approved upstream artifacts** — a compact *context manifest* naming, not inlining, what is attached: `brief` ✓; `canon` ✓ (record count + names); `plan` ✓ (chapter-slot count + titles). The full artifact bodies are **not** copied into the instruction; they are supplied as the run's inputs by `tasks.py → _approved_context` (§4.5). This keeps the instruction short, data-not-instructions, and avoids embedding untrusted canon text verbatim into the user-editable prompt (NFR-006).
+  3. **Selected chapter** (draft/review stages only) — the slot's `title`, `pov`, `tense`, `word_count_target`, and goal/obstacle/outcome, plus a flag that the chapter's existing content (if any) is attached as manuscript context.
+  4. A **stage-appropriate imperative request** reflecting the mapped agent/mode (e.g. draft: "Draft Chapter 3 …"; review: "Continuity-review Chapter 3 against the approved brief, canon and plan").
+
+  The whole instruction is author-visible text. Story content can never reach this template except through fields the author already produced; it is data and is marked as such, and cannot grant tools (NFR-006, REQ-028).
+
+- **Editable + submitted once.** The frontend writes the returned string into the instruction textarea (author may edit). Pressing Propose submit calls the existing `POST /api/novels/{id}/agent-runs` with `{agent_id, mode, instruction: <edited text>, chapter_id?, selected_text?}` — exactly one run (REQ-039).
+
+- **No-auto-run enforcement.** (a) `GET …/propose-instruction` enqueues nothing and writes nothing — a readable assertion; (b) `POST /agent-runs` is the only enqueue path and is invoked only by an explicit author action; (c) page load, section navigation, and approval never call `POST` and never submit a pre-filled field (REQ-030/031/039). The existing manual-start prohibitions (§4.2 rule 2) are unchanged. The worker does **not** receive an auto-run trigger for the propose helper.
+
+**agent-runs body delta.** `AgentRunRequest` gains optional `chapter_id: int | None` and (unchanged) `selected_text`. The worker passes `chapter_id` through to `tasks.drafting_partner`/`story_editor` (below) so generation/review is scoped to one chapter (REQ-040/041).
+
+#### 4.7.3 Approve gating — server-side `stage_ready` predicate (REQ-038/032)
+
+Approve must be **blocked server-side** until the stage's expected artifact (§4.3.1) exists, with a message naming what is missing, and the author must see the artifact before approving. This is *not* a frontend-only disabled button: a crafted approve request is refused.
+
+**Helper.** `app/services/stages_readiness.py → stage_ready(session, novel_id, stage_type) -> StageReadiness` returns `{ ready: bool, artifact_kind: str | None, missing: str | None }` where `missing` is a user-facing copy string naming the missing artifact and how to produce it (REQ-038/034). Predicate per stage:
+
+| Stage | Predicate (ready when…) | Missing message (`missing` / `detail`) |
+|---|---|---|
+| `creative_brief` | `brief` accepted version exists with non-empty content (`resolve_approved_version_id(novel,"brief")` ≠ None) | "No accepted brief yet. Ask the Brief Coach (Propose or Start), accept a brief, then Approve." |
+| `world_and_cast` | `canon` with ≥1 record (count of materialized canon/character/creature records, §4.7.5) | "No canon records yet. Run the World and Cast Builder (Propose or Start), Add at least one proposed record to canon, then Approve." |
+| `story_design` | `plan` with ≥1 chapter slot (materialized `Chapter` slot rows, §4.7.4) | "No chapter grid yet. Run the Story Architect (Propose or Start) and accept a plan with at least one chapter slot, then Approve." |
+| `draft` | ≥1 `Chapter` row with authored/inserted content (**Assumption A1**, §9 — empty slots tolerated) | "No drafted chapter yet. Select a chapter and use Draft (Propose or Start) to write it — or write a chapter yourself — then Approve." |
+| `structural_review` | `review` version whose provenance is `stage_type=="structural_review"` | "No accepted review findings yet. Run the Story Editor (continuity/developmental) and accept the findings, then Approve." |
+| `editorial_passes` | `review` version whose provenance is `stage_type=="editorial_passes"` | "No accepted copy-edit findings yet. Run the Story Editor (line_copy) and accept the findings, then Approve." |
+| `publication_preparation` | `checklist` accepted version exists | "No accepted checklist yet. Run the Publication Readiness Advisor and accept the checklist, then Approve." |
+| `final_checks` | `final_review` version recorded (author) | "No final review recorded yet. Record your final review, then Approve." |
+
+**Review-kind scoping (required for the two `story_editor` stages).** `review` is shared by `structural_review` and `editorial_passes`, so "a review exists" is not enough — approving `structural_review` must not implicitly satisfy `editorial_passes`, and vice-versa. Fix: the Accept provenance records the owning stage. `source_context` becomes `{run_id, stage_type}` (and optionally `mode`); `stage_ready` filters `review` versions by `source_context.stage_type == stage_type`. Correspondingly, `resolve_approved_version_id(novel_id, kind, stage_type=None)` gains a `stage_type` scope so approving `editorial_passes` records its *own* review version, not `structural_review`'s.
+
+**Endpoint order (`POST /api/novels/{id}/stages/{stage_type}/approve`).** Ownership/`ensure_stages` → invalid `stage_type` 404 → locked/already-approved guard 409 (unchanged) → **`stage_ready` check** → resolve/pin `approved_version_id` → `approve_stage`. If `stage_ready.ready` is false, return **`409 Conflict`** with `detail` = the missing-message string and (additive, machine-readable) `code: "expected_artifact_missing"`, `artifact_kind`, `missing` — a crafted approve request is refused with the named message (REQ-038). There is no bypass path.
+
+**Pre-approve visibility (REQ-038/042).** `GET /api/novels/{id}/stages` adds, per stage (additive): `artifact_kind`, `approve_ready: bool`, and `approve_blocker: string | null` (the same `stage_ready` result). The panel uses `approve_ready`/`approve_blocker` to disable Approve and render the named message **without an extra round-trip**, and — because the stage panel already rehydrates the accepted artifact via `getAcceptedArtifact` (UI-ADR-5) — the author **sees the expected artifact** (brief/canon/plan/review/checklist/final_review) in the panel before Approve enables. `approve_ready` is computed read-only in the stages list and cached only per request; content bodies are not embedded in the stages response.
+
+**Invariant (e) holds.** An `approved` stage always has a durable expected artifact (§4.2, REQ-038); an `in_progress` stage with an existing expected artifact is approvable; Propose/Start remains available in every unlocked stage, so the pipeline never reaches a dead end (REQ-039/032).
+
+#### 4.7.4 Chapter slots + per-chapter draft/review (REQ-040/041)
+
+**Slot data shape.** A chapter slot is the unit of generation. The accepted `plan` carries an ordered grid (`outline`/`chapter_grid` entries): `chapter_number`, `title`, `pov`, `tense`, `word_count_target`, `goal`, `obstacle`, `outcome` (optional per field, per REQ-040). Accepting the plan **materializes** slots as ordered `Chapter` rows so they are addressable, navigable, and per-chapter status can be derived (ADR-014).
+
+**`Chapter` model delta (additive, nullable).** Add columns `pov: str | None`, `tense: str | None`, `word_count_target: int | None`, `goal: str | None`, `obstacle: str | None`, `outcome: str | None`. `chapter_number` is the ordered slot index. `beat_outline` remains as the combined fallback for agents that emit a single goals/beats string. This is a design delta (schema + migration), not a code change here.
+
+**Materialize + derive status.** `materialize_plan_slots(novel_id, plan_doc)` upserts `Chapter` rows by `chapter_number` (idempotent; preserves existing `content`/`summary` so accepting a revised plan never wipes drafted prose). `ChapterOut` (in `GET /novels/{id}` and a new `GET /api/novels/{id}/chapters`) gains the slot fields plus a derived `status` ∈ `{planned, empty, drafted, needs_review, approved}`:
+- `planned` — slot exists, no content, and story-design acceptance pending (frontends the "planned/empty" labels of REQ-037);
+- `empty` — slot exists, no content;
+- `drafted` — has content;
+- `needs_review` — has content but an approved upstream (plan/canon) version changed since the chapter's last draft (REQ-027 dependency flag);
+- `approved` — has content and the draft stage is approved (participated in an approved draft).
+Exact rule lives in one backend helper (single source of truth, unit-tested); the frontend renders the label, never computes it.
+
+**Per-chapter draft (REQ-041/012).** `tasks.drafting_partner` gains `chapter_id`. The worker, when `chapter_id` is set, seeds `selected_text`/manuscript context from that chapter's existing content and scopes the run to it; the agent still returns candidate-only output (REQ-033). **Insert now persists per chapter** instead of the current local-only note: the existing `DraftingPanel` "Insert" writes `PATCH /api/novels/{id}/chapters/{chapter_id}` (owner-scoped). This corrects the current defect where inserted prose was kept "on this page only" and lost (violates REQ-012/041). A run for chapter *n* inserts into chapter *n* only; other slots stay untouched.
+
+**Per-chapter review (REQ-041/015).** `tasks.story_editor` gains `chapter_id`: it reads that chapter's manuscript content (+ approved brief/canon/plan context, REQ-013) and records `chapter_id` in run provenance so findings are scoped to one chapter and never touch other chapters. Findings remain suggestions only (REQ-033); no manuscript text is changed by the run.
+
+**New chapter CRUD (REQ-043/012).** `POST /api/novels/{id}/chapters` (manual slot create), `PATCH /api/novels/{id}/chapters/{chapter_id}` (edit content + slot fields; autosave), `DELETE /api/novels/{id}/chapters/{chapter_id}`. All owner-scoped (NFR-001). Autosave uses the same versioning snapshot contract as other artifacts (REQ-009).
+
+#### 4.7.5 Typed canon/character/creature content visibility + CRUD (REQ-042/043/010)
+
+Accepted `world_and_cast_builder` proposals currently collapse into one `canon` document (§4.5). That document persists for downstream retrieval (`approved_canon`), but the left-nav Characters/Creatures/Canon sections need **addressable, owner-scoped records** that open in the center and survive reload (REQ-042).
+
+**Record materialization (ADR-015).** Accepting a canon record **also** writes it to its typed store, keyed by the proposal's `type`:
+- `character` → `Character` row (role, backstory, personality, abilities, arc_summary);
+- `creature` → `Creature` row (species_type, ecology, magical_traits, lore_description);
+- any other type (`place`, `faction`, `magic_rule`, `timeline_event`, `terminology`, `relationship`, `knowledge`, …) → a new **`CanonRecord`** row.
+
+**`CanonRecord` model (new).** `id`, `novel_id` (FK CASCADE), `owner_id`, `record_type`, `name`, `content`, `status` (`provisional`/`approved`/`discarded`/`superseded`), `provenance` (`writer`/`agent`), version link, `created_at`/`updated_at`. Characters and creatures stay in their existing tables (they *are* typed canon records surfaced in their own sections, per REQ-037). The single `canon` artifact remains the downstream-feed container; per-record rows are the navigable/editable view.
+
+**Data fetches.** `NovelDetail` (via `GET /novels/{id}`) already returns `characters`/`creatures`; it gains `canon_records`. The left-nav lists and the center record views read from this single (server-fetched) detail; selecting a record just switches the center view (no per-record fetch required for reads). Edits go through the write endpoints below.
+
+**New CRUD endpoints (REQ-043).**
+- Characters: `POST /api/novels/{id}/characters`, `PATCH /api/novels/{id}/characters/{cid}`, `DELETE /api/novels/{id}/characters/{cid}`.
+- Creatures: `POST /api/novels/{id}/creatures`, `PATCH …/{sid}`, `DELETE …/{sid}`.
+- Canon records: `GET /api/novels/{id}/canon-records`, `POST …`, `PATCH …/{rid}`, `DELETE …/{rid}`.
+
+All owner-scoped; `require_owned`/NFR-001 applies; manual `provenance="writer"`, agent materialization `provenance="agent"`. Content treated as untrusted data at render (XSS/escaping, §5).
+
+#### 4.7.6 Verification plan (REQ-037–REQ-043)
+
+- Left-nav IA: with stages/chapters/characters/creatures/canon present, assert the left panel contains the 8 stages + the four content sections and the center shows only the selected view (no stacked center columns) (REQ-037). Source/grep check: the four left-nav section keys appear in `NovelStudioShell`/`LeftNav`.
+- Propose: `GET /propose-instruction` returns a non-empty instruction naming novel fields + approved artifacts (+ selected chapter at draft/review) and enqueues **zero** runs; pressing Propose creates **exactly one** run whose submitted instruction equals the (optionally edited) pre-filled text; load/navigation/approval with no press creates zero runs (REQ-039/031).
+- Approve gating: for each of the 8 stages, craft `POST …/approve` with no expected artifact → 409 with the named message; produce via Propose→Accept, then Approve succeeds and records `approved_version_id`; `GET /stages` reports `approve_ready:false` + the blocking copy before, and `approve_ready:true` after; `editorial_passes` approve is **not** satisfied by `structural_review` findings and vice-versa (REQ-038/032/035).
+- Chapter slots: Accepting a plan materializes ≥1 slot with fields; slots appear in the Chapters list in order; draft on chapter 2 inserts into chapter 2 only (other slots empty); `story_editor` on chapter 1 references chapter 1 only and changes no manuscript text; manual edit persists after reload (REQ-040/041/033).
+- Visibility/empty states: accept a proposal set containing a character + creature; reload; both appear in their left-nav sections and open in the center; empty sections show the empty-state copy without displacing the center; manual create persists after reload (REQ-042/043).
+
+#### 4.7.7 shadcn/ui component system (REQ-037/043, ADR-018)
+
+The shell and controls of §4.7.1–§4.7.5 are realized with **shadcn/ui** — Radix UI primitives styled with Tailwind, shipped as **copy-in** components rather than a dependency-managed library. The existing Next.js App Router + Tailwind CSS stack is unchanged (no CSS-in-JS, no new build system). Components are vendored under `frontend/components/ui/`, so their source is owned and versioned; interactive components carry `"use client"` only where needed (the shell and nav are client components per §4.7.1). The mapping below is the implementation contract for the frontend developer; it is traceable to the IA (REQ-037) and the content/CRUD sections (REQ-043).
+
+| shadcn/ui component / block | Maps to (design element) | Notes |
+|---|---|---|
+| `Sidebar` block — `SidebarProvider`, `Sidebar`, `SidebarContent`, `SidebarHeader`, `SidebarGroup`, `SidebarMenu`, `SidebarMenuButton`, `SidebarInset` | **Left navigation panel** (§4.7.1) — the five nav sections (Stages, Chapters, Characters, Creatures, World & Cast) render as `SidebarMenu` groups; `SidebarMenuButton` is the `?section=` link | Replaces a hand-built left nav; the selected item carries `aria-current`; collapses to a drawer below `lg` (DESIGN §3.12) |
+| `SidebarMain` / `SidebarInset` | **Center work panel** — the single `<main>` region rendering exactly the selected section's view | Keeps the center the only content region (no stacked lists, REQ-037) |
+| `Tabs` | **Stage workbench** — split between generation controls (Propose / Start) and the accepted-artifact view (REQ-038 pre-approve visibility) | Radix Tabs provides ARIA tab semantics + arrow-key navigation |
+| `Badge` | **Status** — stage status (Locked / In progress / Needs review / Approved) and record status (provisional / approved / discarded / superseded) | Text label is always present; never color alone (NFR-009) |
+| `Command` | **Palette menus** — keyboard-first search/select, e.g. jump-to-section and "Add …" command menus (REQ-043) | Radix CMdk; focus + keyboard handling built in |
+| `Dialog` / `AlertDialog` | **Confirmations** — destructive actions (delete chapter/character/creature/canon record, discard candidate) and approve confirmations | `AlertDialog` for irreversible actions; focus-trapped, ESC closes, focus returns to trigger |
+| `Form` + `Input` / `Select` / `Textarea` | **Manual create/edit CRUD** (§4.7.5, REQ-043) and the agent-control instruction / selected-text fields (§4.7.2) | shadcn `Form` wraps react-hook-form + zod; inline errors via `FormMessage` |
+| `Skeleton` | **Loading** — left-nav rows, panel rehydration (UI-ADR-5), run-status placeholder | No animation under `prefers-reduced-motion` |
+
+**Dependency model (no paid/security change).** The copy-in components add a small set of MIT-licensed, client-side-only open-source runtime dependencies — `radix-ui/*` (primitives), `class-variance-authority`, `clsx`, `tailwind-merge`, and `lucide-react` (icons). None of these touch a provider data path or alter the auth/threat model (§5): content rendering and XSS/escaping rules are unchanged, and all component behavior is client-side (the FastAPI surface, Supabase auth, and any AI provider are unaffected). Rationale, rejected alternatives, and status are recorded in ADR-018.
+
 ## 5. Auth and threat model
 
 **Authentication:** Supabase session JWT verified server-side in `backend/app/core/auth.py`; the `sub` claim becomes the ownership scope for every entity, vector query, job, and object download. Credentials stay server-side.
@@ -338,6 +494,12 @@ From `DESIGN_SPEC.md` §10, plus the prompt-config ADR:
 | ADR-010 | The stage→agent/mode mapping is a single backend constant (`STAGE_AGENT_MAP` in `workflow.py`) exposed via `GET /api/novels/{id}/stages`; `prompts.json` remains authoritative only for prompt content and the per-agent mode set. | One source of truth avoids frontend/backend drift, lets the REQ-029 coverage test assert a single table, and keeps product wiring out of prompt content. Additive GET field; no new endpoint. Alternatives (shared frontend map; `prompts.json` `stages`) were rejected for drift and for mixing binding into prompt content that uses display names rather than `stage_type` identifiers. |
 | ADR-011 | **Structured output:** use relaxed, function-calling structured output (non-strict), not OpenAI strict `response_format` JSON-schema mode; emit hygienic schemas (`extra="forbid"`, typed `items`, `{"type":"object","additionalProperties":false}` for list-of-record items); let the tolerant frontend normalizers absorb shape variance; add a standing schema lint. | Removes the recurring 400s without over-constraining creative fields. Strict mode's "all properties required" rule conflicts with optional creative sub-fields and would degrade conformance; the renderer (which already accepts `string[]|object[]` and scalar fallbacks) is the compatibility layer. Rejected: (a) full strict schemas (rigid, conform-to-schema risk), (c) drop structured output + manual JSON parse (brittle, high maintenance). |
 | ADR-012 | **Accept→persist:** "Accept" persists the candidate as an `ArtifactVersion` of a fixed `kind` per stage/agent via the existing artifacts API; "Approve stage" remains separate and records the accepted working version as `approved_version_id`; downstream stages resolve `get_approved_artifact(novel_id, kind)` and feed it into agent inputs. New kinds `canon`, `plan`, `final_review`. | Makes the flow connected (REQ-029/033/036): accepted brief/canon/plan becomes durable and retrievable, instead of being UI-local. Accept ≠ Approve is preserved (REQ-033). Rejected: persisting on Approve only (candidate edit-ability lost), or implicit "latest timestamp" resolution (provenance/approval must be explicit, REQ-009/REQ-014). |
+| ADR-013 | **Propose instruction is built server-side** by a read-only `GET /novels/{id}/propose-instruction` helper (`build_propose_instruction`), from novel fields + approved upstream artifacts (+ selected chapter), returned as an author-editable instruction string; submission remains the existing `POST /agent-runs`. The helper enqueues nothing. | One deterministic, owner-scoped template keeps the "seeded from approved upstream artifacts" logic testable in one place and avoids the frontend re-serializing artifact content or duplicating the template. The instruction names (not inlines) the artifacts — full bodies go to run inputs via `tasks._approved_context` (NFR-006). Rejected: pure client-side templating (drift/duplication; harder to assert the REQ-039 "names the artifacts" test) and inlining full canon text into the user-editable prompt (bloats + sinks untrusted content). No-auto-run is enforced by the helper being a pure GET and by `POST` being the only enqueue path (REQ-031/039). |
+| ADR-014 | **Chapter slots materialize as `Chapter` rows** with new nullable slot columns (`pov`, `tense`, `word_count_target`, `goal`, `obstacle`, `outcome`); `status` is derived server-side. Accepting the plan upserts slots idempotently (preserving content). Draft "Insert" now persists per chapter via `PATCH /novels/{id}/chapters/{id}`, fixing the current local-only insert (REQ-012/041). | The chapter slot is the unit of generation (REQ-040); materialized rows make it addressable, navigable, editable, and give the left-nav Chapters list a durable, status-bearing source. Rejected: deriving slots only from the `plan` document (un-addressable, no per-chapter persistence) and keeping Insert local-only (loses drafted prose on reload — the reported defect). |
+| ADR-015 | **Canon materializes typed records** — `character`→`Character`, `creature`→`Creature`, other types→new `CanonRecord` — while the single `canon` artifact remains the downstream-feed container for `approved_canon`. New owner-scoped CRUD for characters/creatures/canon records. | Makes generated canon/characters/creatures visible and navigable in their own left-nav sections and editable in the center (REQ-042/043/010), instead of being a persisted-but-invisible `canon` blob (a defect). Rejected: only the `canon` document (invisible, no per-record edit), or a full typed Story Bible now (over-scope for first release; the typed-table split is additive later). |
+| ADR-016 | **Approve gating is a server-side `stage_ready` predicate** (`app/services/stages_readiness.py`) called by the approve endpoint **before** `approve_stage`, returning `409` + a named missing-artifact message when the expected artifact (§4.3.1) is absent; `GET /stages` exposes `approve_ready`/`approve_blocker` per stage for button state + pre-approve visibility; `review` provenance is stage-tagged (`source_context.stage_type`) so the two `story_editor` stages gate independently. | Enforces REQ-038/032 server-side (a crafted request is refused, not just a disabled button), provides pre-approve visibility (REQ-042), and keeps the two-shared-`review` stages honest (REQ-035). Rejected: frontend-only disabled button (bypassable), and a single shared `review`-exists check (would let `structural_review` approval satisfy `editorial_passes`). |
+| ADR-017 | **Section selection lives in the `?section=` URL query**, owned by the client `NovelStudioShell` via `useRouter`/`useSearchParams`, with the server component choosing the initial default section. | Satisfies reload persistence + deep-linking (REQ-042/037) without client-side storage and keeps center-panel selection shallow (no re-render). Rejected: pure `useState` (loses selection on reload), per-section nested routes (heavier, duplicates the shell). |
+| ADR-018 | **Adopt shadcn/ui** (Radix UI primitives + Tailwind CSS + copy-in components) as the Story Studio component system for the REQ-037–REQ-043 redesign, vendored under `frontend/components/ui/`; the existing Next.js App Router + Tailwind stack is unchanged. | Native fit for Next.js + Tailwind (components are React/TSX with `"use client"` only where interactive, styled with Tailwind + CSS variables); **copy-in ownability** (we own and version the component source — no lock-in, trivially extensible); **accessibility from Radix** (WAI-ARIA, keyboard navigation, focus management → supports WCAG 2.2 AA, NFR-009); the **`Sidebar` block matches the two-panel IA** directly (ADR-017). Dependency model: copy-in source plus small MIT-licensed, client-side-only runtime deps (`radix-ui/*`, `class-variance-authority`, `clsx`, `tailwind-merge`, `lucide-react`) — no paid license, no provider data path, no security-posture change (§4.7.7). Rejected: **MUI / Ant Design** (CSS-in-JS + theming clash with Tailwind; large opinionated bundles and a look that fights the studio design), **Chakra** (different theming model; heavy re-skin), and **Radix-only** (no Sidebar/layout blocks — would still require hand-building the layout primitives we are trying to avoid). Status: Accepted (user-approved). |
 
 ## 8. Open architecture gates
 
@@ -375,5 +537,13 @@ For every agent in `prompts.json`:
 - [ ] Retrieve feeds forward: the next agent's inputs contain the approved artifact (`brief`→`world_and_cast_builder`, `brief`+`canon`→`story_architect`, `brief`+`plan`+`canon`→`drafting_partner`), owner-scoped, no cross-novel leak (REQ-013, NFR-006).
 - [ ] Acceptance criteria of the §4.6 walkthrough and `DESIGN_SPEC.md` §3.11 hold for every transition.
 - [ ] No agent run exists that was not author-started (REQ-031); all six agents reachable (REQ-036).
+
+### (iii) UX-redesign checks (REQ-037–REQ-043, v0.4)
+
+- [ ] Left-nav IA: the shell renders 8 stages + Chapters/Characters/Creatures/Canon sections; the center shows only the selected view — no stacked center columns (REQ-037).
+- [ ] Propose: `GET /propose-instruction` returns a non-empty, editable instruction naming novel fields + approved artifacts (+ selected chapter) and enqueues **zero** runs; pressing Propose creates exactly one run with the (possibly edited) instruction; load/navigation/approval create none (REQ-039/031).
+- [ ] Approve gating is server-side: each of the 8 stages returns 409 with a named missing-artifact message before the artifact exists, then Approve succeeds after; `editorial_passes` is not satisfied by `structural_review` findings (REQ-038/032/035); `GET /stages` reports `approve_ready`/`approve_blocker`.
+- [ ] Chapter slots: accepting a plan materializes ≥1 ordered slot; drafting chapter 2 inserts only into chapter 2; `story_editor` on chapter 1 is chapter-1-scoped and mutates no manuscript; manual chapter edits persist after reload (REQ-040/041/033).
+- [ ] Visibility + empty states: accepted canon/characters/creatures appear in their left-nav sections and open in the center after reload; empty sections show empty-state copy without displacing the center; manual create of a chapter slot/character/creature/canon record persists (REQ-042/043).
 
 Each item records its evidence via `harness_task add_evidence` (kind `audit`, verdict PASS) before the architecture task is marked complete.

@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import novels
 from app.api import artifacts, stages
 from app.api import agent_runs
+from app.api import propose
 from app.core.config import settings
 from app.db.init_db import init_db
 
@@ -51,6 +52,7 @@ app.include_router(novels.router)
 app.include_router(stages.router)
 app.include_router(artifacts.router)
 app.include_router(agent_runs.router)
+app.include_router(propose.router)
 
 
 @app.on_event("startup")

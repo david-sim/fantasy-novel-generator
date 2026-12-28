@@ -1,10 +1,18 @@
-import Link from "next/link";
 import { redirect } from "next/navigation";
 import { createServerSupabaseClient } from "@/lib/supabaseServer";
-import { getNovel } from "@/lib/api";
-import ExportButtons from "./ExportButtons";
-import StageRail from "./StageRail";
+import { getNovel, getStages, type Stage } from "@/lib/api";
+import NovelStudioShell from "./NovelStudioShell";
 
+/**
+ * Story Studio route (DESIGN_SPEC §3.12, ARCHITECTURE §4.7.1).
+ *
+ * The server component owns the session redirect and the initial reads —
+ * `getNovel` (fields + chapters + characters + creatures + canon records) and
+ * `getStages` — then hands both to the client `NovelStudioShell`, which owns
+ * the `?section=` selection and renders the left nav + center work panel.
+ * Nothing here stacks navigation lists above content (UI-ADR-6): the center
+ * shows exactly one selected section.
+ */
 export default async function NovelDetailPage({ params }: { params: { id: string } }) {
   const supabase = createServerSupabaseClient();
   const {
@@ -16,121 +24,19 @@ export default async function NovelDetailPage({ params }: { params: { id: string
   }
 
   const novel = await getNovel(Number(params.id), session.access_token);
-  const hasContent = novel.chapters.some((chapter) => !!chapter.content?.trim());
+
+  let initialStages: Stage[] | null = null;
+  try {
+    const stages = await getStages(novel.id, session.access_token);
+    initialStages = [...stages].sort((a, b) => a.position - b.position);
+  } catch {
+    // The shell falls back to a client-side fetch + named error state.
+    initialStages = null;
+  }
 
   return (
-    <main className="mx-auto max-w-3xl space-y-6 p-4 sm:space-y-8 sm:p-8">
-      <div>
-        <Link
-          href="/novels"
-          className="mb-3 inline-block text-sm text-gray-500 hover:text-gray-800"
-        >
-          &larr; Back to My Novels
-        </Link>
-        <h1 className="text-xl font-semibold sm:text-2xl">{novel.title}</h1>
-        <div className="mt-1 flex flex-wrap gap-2 text-sm text-gray-500">
-          {novel.genre && (
-            <span className="rounded-full bg-gray-100 px-2 py-0.5">{novel.genre}</span>
-          )}
-          {novel.tone && (
-            <span className="rounded-full bg-gray-100 px-2 py-0.5">{novel.tone}</span>
-          )}
-          <span className="rounded-full bg-gray-100 px-2 py-0.5">
-            {novel.chapters.length} chapter{novel.chapters.length === 1 ? "" : "s"}
-          </span>
-        </div>
-        {novel.synopsis && <p className="mt-3 text-gray-600">{novel.synopsis}</p>}
-      </div>
-
-      <StageRail novelId={novel.id} />
-
-      <section className="rounded border border-gray-200 p-4">
-        <h2 className="mb-2 text-lg font-semibold">Export</h2>
-        <ExportButtons novelId={novel.id} hasContent={hasContent} />
-      </section>
-
-      <section>
-        <h2 className="mb-2 text-lg font-semibold">Chapters</h2>
-        {novel.chapters.length === 0 ? (
-          <p className="text-sm text-gray-500">No chapters generated yet.</p>
-        ) : (
-          <ul className="space-y-2">
-            {novel.chapters.map((chapter) => (
-              <li key={chapter.id} className="rounded border border-gray-200 p-3">
-                <p className="font-medium">
-                  Chapter {chapter.chapter_number}
-                  {chapter.title ? `: ${chapter.title}` : ""}
-                </p>
-                {chapter.summary && (
-                  <p className="mt-1 text-sm text-gray-600">{chapter.summary}</p>
-                )}
-                {chapter.content && (
-                  <details className="mt-2">
-                    <summary className="cursor-pointer text-sm font-medium text-blue-600 hover:underline">
-                      Read chapter
-                    </summary>
-                    <div className="mt-3 whitespace-pre-wrap border-t border-gray-100 pt-3 text-sm leading-relaxed text-gray-800">
-                      {chapter.content}
-                    </div>
-                  </details>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      <section>
-        <h2 className="mb-2 text-lg font-semibold">Characters</h2>
-        {novel.characters.length === 0 ? (
-          <p className="text-sm text-gray-500">No characters generated yet.</p>
-        ) : (
-          <ul className="space-y-2">
-            {novel.characters.map((character) => (
-              <li key={character.id} className="rounded border border-gray-200 p-3">
-                <p className="font-medium">
-                  {character.name}
-                  {character.role ? ` — ${character.role}` : ""}
-                </p>
-                {character.backstory && (
-                  <p className="mt-1 whitespace-pre-wrap text-sm text-gray-600">
-                    {character.backstory}
-                  </p>
-                )}
-                {character.arc_summary && (
-                  <p className="mt-1 whitespace-pre-wrap text-sm text-gray-500">
-                    <span className="font-medium text-gray-700">Arc:</span> {character.arc_summary}
-                  </p>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      <section>
-        <h2 className="mb-2 text-lg font-semibold">Creatures</h2>
-        {novel.creatures.length === 0 ? (
-          <p className="text-sm text-gray-500">No creatures generated yet.</p>
-        ) : (
-          <ul className="space-y-2">
-            {novel.creatures.map((creature) => (
-              <li key={creature.id} className="rounded border border-gray-200 p-3">
-                <p className="font-medium">
-                  {creature.name}
-                  {creature.species_type ? ` — ${creature.species_type}` : ""}
-                </p>
-                {creature.lore_description && (
-                  <p className="mt-1 whitespace-pre-wrap text-sm text-gray-600">
-                    {creature.lore_description}
-                  </p>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-    </main>
+    <div className="flex min-h-[calc(100vh-0px)] flex-col">
+      <NovelStudioShell novel={novel} initialStages={initialStages} />
+    </div>
   );
 }
-

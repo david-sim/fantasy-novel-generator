@@ -7,36 +7,107 @@ export interface NovelSummary {
   chapter_count: number;
 }
 
+/**
+ * Derived per-chapter status served by the backend (ARCHITECTURE §4.7.4).
+ * The frontend renders the label, never computes it (single source of truth).
+ */
+export type ChapterStatus = "planned" | "empty" | "drafted" | "needs_review" | "approved";
+
+/**
+ * One chapter slot. Since the UX redesign (ARCHITECTURE §4.7.4, ADR-014) the
+ * chapter row is the unit of generation: the plan's grid fields (`pov`,
+ * `tense`, `word_count_target`, `goal`, `obstacle`, `outcome`) and the derived
+ * `status` are additive — servers that predate the change omit them.
+ */
 export interface ChapterOut {
   id: number;
   chapter_number: number;
   title?: string | null;
   content?: string | null;
   summary?: string | null;
+  pov?: string | null;
+  tense?: string | null;
+  word_count_target?: number | null;
+  goal?: string | null;
+  obstacle?: string | null;
+  outcome?: string | null;
+  status?: ChapterStatus | null;
 }
 
+/** Record lifecycle + provenance shared by canon/character/creature rows (§4.7.5). */
+export type RecordStatus = "provisional" | "approved" | "discarded" | "superseded";
+export type RecordProvenance = "writer" | "agent";
+
+/**
+ * Character record. `personality`/`abilities`/`status`/`provenance` are
+ * additive (typed-canon materialization, ARCHITECTURE §4.7.5, ADR-015).
+ */
 export interface CharacterOut {
   id: number;
   name: string;
   role?: string | null;
   backstory?: string | null;
+  personality?: string | null;
+  abilities?: string | null;
   arc_summary?: string | null;
+  status?: RecordStatus | null;
+  provenance?: RecordProvenance | null;
 }
 
+/** Creature record; additive fields per ARCHITECTURE §4.7.5. */
 export interface CreatureOut {
   id: number;
   name: string;
   species_type?: string | null;
+  ecology?: string | null;
+  magical_traits?: string | null;
   lore_description?: string | null;
+  status?: RecordStatus | null;
+  provenance?: RecordProvenance | null;
+}
+
+/**
+ * Typed non-character/creature world/cast record (ARCHITECTURE §4.7.5):
+ * place/faction/magic_rule/timeline_event/terminology/relationship/knowledge.
+ * `record_type` stays an open string so future types render without a UI change.
+ */
+export interface CanonRecordOut {
+  id: number;
+  record_type: string;
+  name: string;
+  content?: string | null;
+  status?: RecordStatus | null;
+  provenance?: RecordProvenance | null;
 }
 
 export interface NovelDetail extends NovelSummary {
   chapters: ChapterOut[];
   characters: CharacterOut[];
   creatures: CreatureOut[];
+  /** Additive on the UX-redesign backend; pre-change servers omit it. */
+  canon_records?: CanonRecordOut[];
 }
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
+/**
+ * Error thrown by {@link apiRequest} with the HTTP status and the machine
+ * readable `code` when the FastAPI body served one (e.g. the approve gate's
+ * `expected_artifact_missing`, ARCHITECTURE §4.7.3). `message` holds the
+ * served `detail` so the UI can render the named missing-artifact copy
+ * verbatim (REQ-038).
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+
+  constructor(message: string, status: number, code: string | null = null) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
 
 /**
  * Thin fetch wrapper for the FastAPI backend. Attaches the Supabase session
@@ -61,7 +132,23 @@ async function apiRequest<T>(
   });
 
   if (!res.ok) {
-    throw new Error(`API request to ${path} failed: ${res.status} ${res.statusText}`);
+    // FastAPI error bodies carry a human-readable `detail` (e.g. the 409
+    // named missing-artifact message from the approve gate, ARCHITECTURE
+    // §4.7.3). Surface it so the UI can render the served message verbatim.
+    let detail: string | null = null;
+    let code: string | null = null;
+    try {
+      const body = await res.json();
+      if (typeof body?.detail === "string") detail = body.detail;
+      if (typeof body?.code === "string") code = body.code;
+    } catch {
+      // Non-JSON error body — fall back to the status line below.
+    }
+    throw new ApiError(
+      detail ?? `API request to ${path} failed: ${res.status} ${res.statusText}`,
+      res.status,
+      code
+    );
   }
 
   if (res.status === 204) {
@@ -80,6 +167,17 @@ function apiPost<T>(path: string, body: unknown, accessToken: string): Promise<T
     method: "POST",
     body: JSON.stringify(body),
   });
+}
+
+function apiPatch<T>(path: string, body: unknown, accessToken: string): Promise<T> {
+  return apiRequest<T>(path, accessToken, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
+function apiDelete<T>(path: string, accessToken: string): Promise<T> {
+  return apiRequest<T>(path, accessToken, { method: "DELETE" });
 }
 
 export interface NovelCreateInput {
@@ -108,12 +206,17 @@ export function getNovel(novelId: number, accessToken: string): Promise<NovelDet
 /** Status lifecycle of a single agent run (backend `app/api/agent_runs.py`). */
 export type AgentRunStatus = "queued" | "running" | "succeeded" | "failed";
 
-/** Body accepted by `POST /api/novels/{id}/agent-runs`. */
+/**
+ * Body accepted by `POST /api/novels/{id}/agent-runs`. `chapter_id` is additive
+ * from the UX redesign (ARCHITECTURE §4.7.2/§4.7.4): when set, draft/review runs
+ * are scoped to that one chapter (REQ-040/041).
+ */
 export interface AgentRunCreateInput {
   agent_id: string;
   instruction: string;
   mode?: string | null;
   selected_text?: string | null;
+  chapter_id?: number | null;
 }
 
 /** 202 response of `POST /api/novels/{id}/agent-runs`. */
@@ -925,6 +1028,46 @@ export interface Stage {
   modes?: string[] | null;
   default_mode?: string | null;
   label?: string | null;
+  /**
+   * Approve-gate fields served additively by `GET /stages` (ADR-016,
+   * ARCHITECTURE §4.7.3) from the server-side `stage_ready` predicate:
+   * - `artifact_kind`: the expected artifact kind for this stage.
+   * - `approve_ready`: true when the expected artifact exists — Approve may
+   *   enable only from this value (UI-ADR-8 / REQ-038).
+   * - `approve_blocker`: named missing-artifact message to render while the
+   *   button is disabled.
+   * All optional so a pre-change backend keeps rendering (approve then falls
+   * back to the status-only gate; the server still enforces the 409).
+   */
+  artifact_kind?: ArtifactKind | string | null;
+  approve_ready?: boolean | null;
+  approve_blocker?: string | null;
+}
+
+/**
+ * Approve-gate presentation derived from the served readiness fields
+ * (UI-ADR-8 / REQ-038). The disabled button is presentation only — the
+ * backend's 409 on `POST /approve` is the actual gate (ARCHITECTURE §4.7.3).
+ *
+ * - `approve_ready === true`  → enabled, no blocker.
+ * - `approve_ready === false` → disabled with the served `approve_blocker`
+ *   message (generic fallback copy when the server omitted the string).
+ * - `approve_ready == null`   → the backend predates the additive fields;
+ *   enabled so status-only behavior (REQ-032) applies. Never guess `false`.
+ */
+export function approveGateFor(stage: Stage): {
+  enabled: boolean;
+  blocker: string | null;
+} {
+  if (stage.approve_ready === false) {
+    return {
+      enabled: false,
+      blocker:
+        stage.approve_blocker?.trim() ||
+        `This stage has no accepted ${stage.artifact_kind ?? "artifact"} yet — produce it first (Propose or Start, then Accept), then Approve.`,
+    };
+  }
+  return { enabled: true, blocker: null };
 }
 
 /** Body returned by the approve endpoint: the stage just approved. */
@@ -955,6 +1098,241 @@ export function approveStage(
     accessToken,
     { method: "POST" }
   );
+}
+
+/* --------------------------------------------------------------------------
+ * Propose-first (DESIGN_SPEC §3.13, ARCHITECTURE §4.7.2, ADR-013).
+ * `GET /propose-instruction` is a pure read that returns a server-built,
+ * author-editable instruction. It never enqueues a run, and the frontend must
+ * not POST /agent-runs from it — only an explicit submit runs (REQ-039/031).
+ * ------------------------------------------------------------------------ */
+
+export interface ProposeInstructionParams {
+  stage_type: string;
+  mode?: string | null;
+  chapter_id?: number | null;
+}
+
+/** 200 response of `GET /api/novels/{id}/propose-instruction`. */
+export interface ProposeInstructionResponse {
+  instruction: string;
+}
+
+export function getProposeInstruction(
+  novelId: number,
+  params: ProposeInstructionParams,
+  accessToken: string
+): Promise<ProposeInstructionResponse> {
+  const query = new URLSearchParams({ stage_type: params.stage_type });
+  if (params.mode) query.set("mode", params.mode);
+  if (params.chapter_id !== null && params.chapter_id !== undefined) {
+    query.set("chapter_id", String(params.chapter_id));
+  }
+  return apiFetch<ProposeInstructionResponse>(
+    `/api/novels/${novelId}/propose-instruction?${query.toString()}`,
+    accessToken
+  );
+}
+
+/* --------------------------------------------------------------------------
+ * Chapter slots + per-chapter draft/review CRUD (ARCHITECTURE §4.7.4,
+ * ADR-014, REQ-040/041/043). All endpoints are owner-scoped (NFR-001).
+ * ------------------------------------------------------------------------ */
+
+/** `GET /api/novels/{id}/chapters` — ordered slot rows with derived status. */
+export function getChapters(novelId: number, accessToken: string): Promise<ChapterOut[]> {
+  return apiFetch<ChapterOut[]>(`/api/novels/${novelId}/chapters`, accessToken);
+}
+
+export interface ChapterCreateInput {
+  title?: string | null;
+  content?: string | null;
+  pov?: string | null;
+  tense?: string | null;
+  word_count_target?: number | null;
+  goal?: string | null;
+  obstacle?: string | null;
+  outcome?: string | null;
+}
+
+/** `POST /api/novels/{id}/chapters` — manual chapter slot (REQ-043). */
+export function createChapter(
+  novelId: number,
+  body: ChapterCreateInput,
+  accessToken: string
+): Promise<ChapterOut> {
+  return apiPost<ChapterOut>(`/api/novels/${novelId}/chapters`, body, accessToken);
+}
+
+/**
+ * `PATCH /api/novels/{id}/chapters/{chapterId}` — persists manuscript content
+ * + slot fields. This is what makes Draft "Insert" durable per chapter
+ * (REQ-012/041 — the old local-only insert is the corrected defect).
+ */
+export function updateChapter(
+  novelId: number,
+  chapterId: number,
+  body: Partial<ChapterCreateInput> & { summary?: string | null },
+  accessToken: string
+): Promise<ChapterOut> {
+  return apiPatch<ChapterOut>(
+    `/api/novels/${novelId}/chapters/${chapterId}`,
+    body,
+    accessToken
+  );
+}
+
+/** `DELETE /api/novels/{id}/chapters/{chapterId}`. */
+export function deleteChapter(
+  novelId: number,
+  chapterId: number,
+  accessToken: string
+): Promise<void> {
+  return apiRequest<void>(`/api/novels/${novelId}/chapters/${chapterId}`, accessToken, {
+    method: "DELETE",
+  });
+}
+
+/* --------------------------------------------------------------------------
+ * Characters / Creatures / Canon records — manual create/edit (ADR-015,
+ * ARCHITECTURE §4.7.5, REQ-042/043). Manual records save with
+ * `provenance="writer"` server-side; agent materialization uses "agent".
+ * ------------------------------------------------------------------------ */
+
+export interface CharacterCreateInput {
+  name: string;
+  role?: string | null;
+  backstory?: string | null;
+  personality?: string | null;
+  abilities?: string | null;
+  arc_summary?: string | null;
+}
+
+export type CharacterUpdateInput = Partial<CharacterCreateInput> & {
+  status?: RecordStatus;
+};
+
+export function createCharacter(
+  novelId: number,
+  body: CharacterCreateInput,
+  accessToken: string
+): Promise<CharacterOut> {
+  return apiPost<CharacterOut>(`/api/novels/${novelId}/characters`, body, accessToken);
+}
+
+export function updateCharacter(
+  novelId: number,
+  characterId: number,
+  body: CharacterUpdateInput,
+  accessToken: string
+): Promise<CharacterOut> {
+  return apiPatch<CharacterOut>(
+    `/api/novels/${novelId}/characters/${characterId}`,
+    body,
+    accessToken
+  );
+}
+
+export function deleteCharacter(
+  novelId: number,
+  characterId: number,
+  accessToken: string
+): Promise<void> {
+  return apiRequest<void>(`/api/novels/${novelId}/characters/${characterId}`, accessToken, {
+    method: "DELETE",
+  });
+}
+
+export interface CreatureCreateInput {
+  name: string;
+  species_type?: string | null;
+  ecology?: string | null;
+  magical_traits?: string | null;
+  lore_description?: string | null;
+}
+
+export type CreatureUpdateInput = Partial<CreatureCreateInput> & {
+  status?: RecordStatus;
+};
+
+export function createCreature(
+  novelId: number,
+  body: CreatureCreateInput,
+  accessToken: string
+): Promise<CreatureOut> {
+  return apiPost<CreatureOut>(`/api/novels/${novelId}/creatures`, body, accessToken);
+}
+
+export function updateCreature(
+  novelId: number,
+  creatureId: number,
+  body: CreatureUpdateInput,
+  accessToken: string
+): Promise<CreatureOut> {
+  return apiPatch<CreatureOut>(
+    `/api/novels/${novelId}/creatures/${creatureId}`,
+    body,
+    accessToken
+  );
+}
+
+export function deleteCreature(
+  novelId: number,
+  creatureId: number,
+  accessToken: string
+): Promise<void> {
+  return apiRequest<void>(`/api/novels/${novelId}/creatures/${creatureId}`, accessToken, {
+    method: "DELETE",
+  });
+}
+
+/** `GET /api/novels/{id}/canon-records` — typed world/cast records. */
+export function getCanonRecords(
+  novelId: number,
+  accessToken: string
+): Promise<CanonRecordOut[]> {
+  return apiFetch<CanonRecordOut[]>(`/api/novels/${novelId}/canon-records`, accessToken);
+}
+
+export interface CanonRecordCreateInput {
+  name: string;
+  record_type: string;
+  content?: string | null;
+}
+
+export type CanonRecordUpdateInput = Partial<CanonRecordCreateInput> & {
+  status?: RecordStatus;
+};
+
+export function createCanonRecord(
+  novelId: number,
+  body: CanonRecordCreateInput,
+  accessToken: string
+): Promise<CanonRecordOut> {
+  return apiPost<CanonRecordOut>(`/api/novels/${novelId}/canon-records`, body, accessToken);
+}
+
+export function updateCanonRecord(
+  novelId: number,
+  recordId: number,
+  body: CanonRecordUpdateInput,
+  accessToken: string
+): Promise<CanonRecordOut> {
+  return apiPatch<CanonRecordOut>(
+    `/api/novels/${novelId}/canon-records/${recordId}`,
+    body,
+    accessToken
+  );
+}
+
+export function deleteCanonRecord(
+  novelId: number,
+  recordId: number,
+  accessToken: string
+): Promise<void> {
+  return apiRequest<void>(`/api/novels/${novelId}/canon-records/${recordId}`, accessToken, {
+    method: "DELETE",
+  });
 }
 
 /* --------------------------------------------------------------------------
@@ -1102,7 +1480,9 @@ export interface AcceptedArtifactWrite {
  * Accept (UI-ADR-4, REQ-033): find-or-create the novel's artifact for `kind`
  * (the create endpoint is not an upsert), then write the serialized candidate
  * as a new version with `origin` provenance, `provisional` approval status and
- * `{ run_id }` source context. Changes no stage status.
+ * `{ run_id, stage_type }` source context — the stage tag lets the two
+ * `story_editor` stages gate independently (ARCHITECTURE §4.7.3). Changes no
+ * stage status.
  */
 export async function persistAcceptedArtifact(
   novelId: number,
@@ -1110,7 +1490,8 @@ export async function persistAcceptedArtifact(
   content: string,
   runId: string | null,
   accessToken: string,
-  origin: "agent" | "writer" = "agent"
+  origin: "agent" | "writer" = "agent",
+  stageType?: string | null
 ): Promise<AcceptedArtifactWrite> {
   const artifacts = await listArtifacts(novelId, accessToken);
   const existing = artifacts.find((item) => item.kind === kind);
@@ -1121,7 +1502,10 @@ export async function persistAcceptedArtifact(
       content,
       origin,
       approval_status: "provisional",
-      source_context: runId ? { run_id: runId } : {},
+      source_context: {
+        ...(runId ? { run_id: runId } : {}),
+        ...(stageType ? { stage_type: stageType } : {}),
+      },
     },
     accessToken
   );

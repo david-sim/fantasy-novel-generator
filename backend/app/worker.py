@@ -48,7 +48,7 @@ def _update_agent_run(run_id: str, **fields: object) -> None:
                 setattr(run, key, value)
 
 
-def run_agent_job(run_id: str, novel_id: int, agent_id: str, mode: str | None = None, instruction: str = "", selected_text: str | None = None) -> None:
+def run_agent_job(run_id: str, novel_id: int, agent_id: str, mode: str | None = None, instruction: str = "", selected_text: str | None = None, chapter_id: int | None = None) -> None:
     import inspect
 
     from app.agents import tasks
@@ -68,6 +68,9 @@ def run_agent_job(run_id: str, novel_id: int, agent_id: str, mode: str | None = 
             kwargs["mode"] = mode
         if "novel_id" in params and novel_id:
             kwargs["novel_id"] = novel_id
+        # §4.7.4: per-chapter draft/review scoping (chapter-aware tasks only).
+        if "chapter_id" in params and chapter_id:
+            kwargs["chapter_id"] = chapter_id
         if "prose_config" in params:
             kwargs["prose_config"] = get_prose_defaults()
         allowance = int(os.getenv("AGENT_ALLOWANCE_CREDITS", "1000"))
